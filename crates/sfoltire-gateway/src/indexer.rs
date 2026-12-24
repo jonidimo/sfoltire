@@ -47,6 +47,8 @@ pub struct IndexRequest {
     /// Also index `.md`, `.txt`, and `.rst` prose documents and build narrative
     /// graph edges (enabled for `docs`, `chat`, and `mixed` Knowledge Bases).
     pub include_docs: bool,
+    /// Opt in to indexing Stata, R, LaTeX, SQL and Quarto files as prose.
+    pub include_research_docs: bool,
 }
 
 impl IndexRequest {
@@ -62,6 +64,23 @@ impl IndexRequest {
             chunk_chars: 1_600,
             chunk_overlap: 260,
             include_docs: false,
+            include_research_docs: false,
+        }
+    }
+
+    fn includes_document(&self, path: &Path) -> bool {
+        if !self.include_docs && !self.include_research_docs {
+            return false;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            return false;
+        };
+        match ext.to_ascii_lowercase().as_str() {
+            "md" | "txt" | "rst" => self.include_docs,
+            "do" | "ado" | "mata" | "r" | "rmd" | "tex" | "bib" | "sty" | "sql" | "qmd" => {
+                self.include_research_docs
+            }
+            _ => false,
         }
     }
 }
@@ -195,8 +214,7 @@ pub async fn index_project(
             continue;
         }
         let code_lang = Language::from_path(path);
-        let is_doc = req.include_docs && code_lang.is_none() && is_doc_extension(path);
-        if code_lang.is_none() && !is_doc {
+        if code_lang.is_none() && !req.includes_document(path) {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -225,7 +243,19 @@ pub async fn index_project(
             report.skipped += 1;
             continue;
         };
-        let hash = FoldedBlock::content_hash(&String::from_utf8_lossy(&bytes));
+        // PostgreSQL text cannot contain NUL. Drop stale document text when
+        // a file becomes binary, without changing how the code index handles it.
+        let Some(source) = String::from_utf8(bytes)
+            .ok()
+            .filter(|s| code_lang.is_some() || !s.contains('\0'))
+        else {
+            if code_lang.is_none() {
+                seen_paths.remove(&rel);
+            }
+            report.skipped += 1;
+            continue;
+        };
+        let hash = FoldedBlock::content_hash(&source);
         let hash_bytes = hex::decode(&hash).unwrap_or_default();
 
         // Contents identical but mtime changed (touch, checkout): refresh the
@@ -248,10 +278,6 @@ pub async fn index_project(
             }
         }
 
-        let Ok(source) = String::from_utf8(bytes) else {
-            report.skipped += 1;
-            continue;
-        };
         report.bytes += source.len() as u64;
         let unit = if let Some(language) = code_lang {
             parse_unit(
@@ -339,8 +365,12 @@ pub async fn index_project(
     for unit in &units {
         report.edges += persist_unit_edges(gateway, req, unit, &ctx).await?;
     }
-    if req.include_docs {
-        report.edges += rebuild_document_edges(&gateway.pool, &req.project).await?;
+    if req.include_docs || req.include_research_docs {
+        // With fewer than two prose blocks the chat fallback connects every
+        // block, including unrelated code symbols. Research files are prose only.
+        let allow_chat_fallback = !req.include_research_docs;
+        report.edges +=
+            rebuild_document_edges_inner(&gateway.pool, &req.project, allow_chat_fallback).await?;
     }
 
     if req.embed {
@@ -941,12 +971,6 @@ pub(crate) async fn embed_sync_with_job(
     embedded
 }
 
-fn is_doc_extension(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "md" | "txt" | "rst"))
-}
-
 fn parse_doc_unit(
     rel: &str,
     source: &str,
@@ -1037,6 +1061,14 @@ pub async fn rebuild_document_edges(
     pool: &sqlx::PgPool,
     project: &str,
 ) -> Result<usize, GatewayError> {
+    rebuild_document_edges_inner(pool, project, true).await
+}
+
+async fn rebuild_document_edges_inner(
+    pool: &sqlx::PgPool,
+    project: &str,
+    allow_chat_fallback: bool,
+) -> Result<usize, GatewayError> {
     let mut rows = sqlx::query_as::<_, (String, String, i32, String)>(
         r#"
         SELECT mem_id, path, line_start, raw_content
@@ -1051,7 +1083,7 @@ pub async fn rebuild_document_edges(
     .fetch_all(pool)
     .await?;
 
-    if rows.len() < 2 {
+    if allow_chat_fallback && rows.len() < 2 {
         rows = sqlx::query_as::<_, (String, String, i32, String)>(
             r#"
             SELECT mem_id,
@@ -1447,6 +1479,65 @@ fn mtime_ns(meta: &std::fs::Metadata) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn research_extensions_require_explicit_opt_in() {
+        let mut req = IndexRequest::new(".", "test");
+        let files = [
+            "fit.do",
+            "util.ado",
+            "calc.mata",
+            "fit.R",
+            "fit.r",
+            "report.Rmd",
+            "paper.tex",
+            "refs.bib",
+            "paper.sty",
+            "pull.SQL",
+            "report.qmd",
+        ];
+        for include_docs in [false, true] {
+            req.include_docs = include_docs;
+            for enabled in [false, true] {
+                req.include_research_docs = enabled;
+                for file in files {
+                    assert_eq!(req.includes_document(Path::new(file)), enabled, "{file}");
+                }
+                for file in ["notes.md", "notes.txt", "notes.rst"] {
+                    assert_eq!(req.includes_document(Path::new(file)), include_docs);
+                }
+                for file in [
+                    "rows.dta",
+                    "data.RData",
+                    "data.rds",
+                    "rows.csv",
+                    "db.sql.gz",
+                    "README",
+                ] {
+                    assert!(!req.includes_document(Path::new(file)), "{file}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn research_document_chunks_preserve_source_lines() {
+        let mut req = IndexRequest::new(".", "test");
+        req.chunk_chars = 400;
+        req.chunk_overlap = 50;
+        let source = "-- résumé\r\n".repeat(60) + "SELECT 'β' AS slope;\r\n";
+        let unit = parse_doc_unit("query.sql", &source, "test", 0, source.len() as i64, &req);
+        assert!(unit.blocks.len() > 1);
+        let last = unit.blocks.last().unwrap();
+        assert_eq!(last.path, "query.sql");
+        let lines = source.lines().count();
+        assert_eq!(last.line_end as usize, lines);
+        assert_eq!(
+            last.line_start as usize,
+            lines + 1 - last.raw_content.lines().count()
+        );
+        assert!(last.raw_content.ends_with("SELECT 'β' AS slope;\r\n"));
+    }
 
     #[test]
     fn small_symbols_are_one_chunk() {

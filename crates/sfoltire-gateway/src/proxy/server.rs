@@ -1209,6 +1209,8 @@ struct UpsertProjectBody {
     #[serde(default)]
     index_root: bool,
     #[serde(default)]
+    include_research_docs: bool,
+    #[serde(default)]
     documents: Vec<IngestDocumentBody>,
     #[serde(default = "default_true_flag")]
     embed: bool,
@@ -1241,6 +1243,7 @@ async fn upsert_project(
         source_kind: body.source_kind,
         root_path: body.root_path,
         index_root: body.index_root,
+        include_research_docs: body.include_research_docs,
         documents,
         embed: body.embed,
         async_embed: body.async_embed,
@@ -3292,6 +3295,8 @@ struct IndexBody {
     root: String,
     project: Option<String>,
     #[serde(default)]
+    include_research_docs: bool,
+    #[serde(default)]
     embed: bool,
     #[serde(default)]
     prune: bool,
@@ -3322,6 +3327,7 @@ async fn index_project(
     };
     gw.ensure_index_root_allowed(&body.root)?;
     let mut req = crate::indexer::IndexRequest::new(body.root, project);
+    req.include_research_docs = body.include_research_docs;
     req.embed = body.embed;
     req.prune = body.prune;
     let report = crate::indexer::index_project(&gw, &req).await?;

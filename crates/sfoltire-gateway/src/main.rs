@@ -111,6 +111,9 @@ enum Command {
         /// Only record memory; do not call the CPU embedder.
         #[arg(long)]
         no_embed: bool,
+        /// Also index Stata, R, LaTeX, SQL and Quarto files as text.
+        #[arg(long)]
+        include_research_docs: bool,
         /// Delete existing memory for the project first.
         #[arg(long)]
         prune: bool,
@@ -416,6 +419,7 @@ async fn run(cli: Cli) -> Result<i32, GatewayError> {
             root,
             project,
             no_embed,
+            include_research_docs,
             prune,
             force,
         } => {
@@ -424,6 +428,7 @@ async fn run(cli: Cli) -> Result<i32, GatewayError> {
             let project = project.unwrap_or_else(|| cfg.project.clone());
             let mut req = indexer::IndexRequest::new(root.clone(), project.clone());
             req.embed = !no_embed;
+            req.include_research_docs = include_research_docs;
             req.prune = prune;
             req.force = force;
             let report = indexer::index_project(&gateway, &req).await?;

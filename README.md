@@ -163,7 +163,7 @@ sfoltire migrate
 sfoltire doctor
 sfoltire init      [--force]
 sfoltire integrate [--all] [--dry-run] [--uninstall] [--harness NAME] [--no-skill]
-sfoltire index     <root> [--project P] [--no-embed] [--prune] [--force]
+sfoltire index     <root> [--project P] [--include-research-docs] [--no-embed] [--prune] [--force]
 sfoltire watch     <root> [--project P] [--no-embed] [--debounce-ms 300] [--no-initial]
 sfoltire mcp
 sfoltire query     <text> [--project P] [--top-k N] [--kinds a,b] [--path-prefix P] [--json] [--no-ppr]
@@ -171,6 +171,12 @@ sfoltire bench     [--rows 5000] [--iterations 50] [--top-k 10] [--keep] [--json
 sfoltire hygiene   [--json] [--strict]
 sfoltire gc        [--older-than 30d] [--project P] [--dry-run] [--no-vacuum] [--json]
 ```
+
+### Research files (opt-in)
+
+`sfoltire index ./paper --project paper --include-research-docs` also indexes Stata (`.do`, `.ado`, `.mata`), R (`.R`, `.Rmd`), LaTeX (`.tex`, `.bib`, `.sty`), SQL (`.sql`) and Quarto (`.qmd`) as UTF-8 text. Extensions are case-insensitive. Search results retain the original path and line numbers. Files are never executed. Check the folder for sensitive content, including SQL dumps, before indexing.
+
+Set `"include_research_docs": true` on `POST /v1/index` or, with `"index_root": true`, on `POST /v1/projects` or MCP `upsert_project`. Repeat the option on each scan. A full scan without it removes previously indexed research files from the index. The live watcher remains code-only.
 
 ### HTTP Endpoints (`127.0.0.1:8083`, composable with `/p/<slug>` and `/u/<alias>`)
 

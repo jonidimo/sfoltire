@@ -806,6 +806,103 @@ async fn indexer_builds_blocks_edges_and_searchable_symbols(pool: PgPool) {
     );
 }
 
+#[sqlx::test(migrations = "../../migrations")]
+async fn research_docs_are_opt_in_and_follow_folder_changes(pool: PgPool) {
+    let gw = gateway(pool.clone());
+    let base = spawn_router(gw.clone()).await;
+    let root = std::env::temp_dir().join(format!("sfoltire-research-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    std::fs::write(root.join(".gitignore"), "private.sql\n").unwrap();
+    std::fs::write(root.join("private.sql"), "SELECT 1").unwrap();
+    std::fs::write(root.join("panel.dta"), "excluded data").unwrap();
+    std::fs::write(root.join("binary.R"), b"invalid\0text").unwrap();
+    std::fs::write(root.join("notes.md"), "# Notes\n").unwrap();
+    let source = "* estimation sample\nkeep if sampleflag == 1\n";
+    let file = root.join("src/sample.do");
+    std::fs::write(&file, source).unwrap();
+
+    let http = reqwest::Client::new();
+    let scan =
+        |body: &serde_json::Value| http.post(format!("{base}/v1/projects")).json(body).send();
+    let mut body = serde_json::json!({
+        "project": "test", "root_path": root, "source_kind": "mixed",
+        "index_root": true, "embed": false
+    });
+    scan(&body).await.unwrap().error_for_status().unwrap();
+    assert_eq!(
+        store::project_paths(&pool, "test").await.unwrap(),
+        ["notes.md"]
+    );
+
+    body["include_research_docs"] = true.into();
+    scan(&body).await.unwrap().error_for_status().unwrap();
+    assert_eq!(
+        store::project_paths(&pool, "test").await.unwrap(),
+        ["notes.md", "src/sample.do"]
+    );
+    let hits = gw
+        .search(SearchRequest {
+            query: "sampleflag".into(),
+            project: Some("test".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let hit = hits.iter().find(|h| h.path == "src/sample.do").unwrap();
+    let read = || store::get_memory_block(&pool, &hit.mem_id);
+    let block = read().await.unwrap().unwrap();
+    assert_eq!(block.source_kind, "prose");
+    assert_eq!((block.line_start, block.line_end), (1, 2));
+    assert_eq!(block.raw_content, source);
+
+    std::fs::write(&file, "keep if revised == 1\n").unwrap();
+    scan(&body).await.unwrap().error_for_status().unwrap();
+    let edited = read().await.unwrap().unwrap();
+    assert_eq!(edited.raw_content, "keep if revised == 1\n");
+    assert_eq!(edited.line_end, 1);
+
+    std::fs::remove_file(&file).unwrap();
+    scan(&body).await.unwrap().error_for_status().unwrap();
+    assert!(read().await.unwrap().is_none());
+    assert_eq!(
+        store::project_paths(&pool, "test").await.unwrap(),
+        ["notes.md"]
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn research_scan_does_not_link_code_as_document_sections(pool: PgPool) {
+    let root = std::env::temp_dir().join(format!("sfoltire-graph-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("sample.py"), "def sample():\n    return 1\n").unwrap();
+    std::fs::write(root.join("query.sql"), "SELECT 1\n").unwrap();
+    let base = spawn_router(gateway(pool.clone())).await;
+    let http = reqwest::Client::new();
+    let mut body = serde_json::json!({
+        "root": root, "project": "test", "include_research_docs": true
+    });
+    let scan = |body: &serde_json::Value| http.post(format!("{base}/v1/index")).json(body).send();
+    scan(&body).await.unwrap().error_for_status().unwrap();
+    assert_eq!(
+        store::project_paths(&pool, "test").await.unwrap(),
+        ["query.sql", "sample.py"]
+    );
+    let edges = store::edges_for_project(&pool, "test").await.unwrap();
+    assert!(edges.iter().any(|e| e.edge_kind == "define"));
+    assert!(!edges.iter().any(|e| e.edge_kind.starts_with("doc_")));
+
+    body["include_research_docs"] = false.into();
+    scan(&body).await.unwrap().error_for_status().unwrap();
+    assert_eq!(
+        store::project_paths(&pool, "test").await.unwrap(),
+        ["sample.py"]
+    );
+    assert!(root.join("query.sql").is_file());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 // ── HTTP proxy ──────────────────────────────────────────────────────────────
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -3282,6 +3379,7 @@ async fn upsert_project_activation_and_workspace_routing(pool: PgPool) {
                 source_kind: Some("mixed".to_string()),
                 root_path: Some("/workspace/assets/demo2".to_string()),
                 index_root: false,
+                include_research_docs: false,
                 documents: vec![sfoltire_gateway::service::UpsertDocumentInput {
                     title: "Shader Spec".to_string(),
                     content: "Fresnel glass dome spec with bloom pass.".to_string(),
@@ -3538,6 +3636,7 @@ async fn upsert_project_kb_handles_multibyte_chunk_boundaries(pool: PgPool) {
                 source_kind: Some("docs".to_string()),
                 root_path: None,
                 index_root: false,
+                include_research_docs: false,
                 documents: vec![sfoltire_gateway::service::UpsertDocumentInput {
                     title: "multibyte.md".to_string(),
                     content: doc,
@@ -4093,6 +4192,7 @@ async fn inspect_symbol_source_isolates_homonymous_methods_in_same_file(pool: Pg
         force: true,
         prune: false,
         include_docs: false,
+        include_research_docs: false,
         max_file_bytes: 1_000_000,
         chunk_chars: 2_000,
         chunk_overlap: 200,

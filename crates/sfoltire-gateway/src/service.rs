@@ -127,6 +127,8 @@ pub struct UpsertProjectInput {
     #[serde(default)]
     pub index_root: bool,
     #[serde(default)]
+    pub include_research_docs: bool,
+    #[serde(default)]
     pub documents: Vec<UpsertDocumentInput>,
     #[serde(default = "default_true")]
     pub embed: bool,
@@ -565,6 +567,7 @@ impl Gateway {
             let mut req = crate::indexer::IndexRequest::new(&root_path, &project);
             req.embed = body.embed;
             req.include_docs = source_kind != "code";
+            req.include_research_docs = body.include_research_docs;
             Some(crate::indexer::index_project(self, &req).await?)
         } else {
             None

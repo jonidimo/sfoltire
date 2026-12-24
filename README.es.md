@@ -146,6 +146,10 @@ Cada proyecto opera en una capa distinta; es un mapa factual, no un ranking.
 sfoltire serve | migrate | doctor | init | integrate | index | watch | mcp | query | bench | hygiene | gc
 ```
 
+`sfoltire index ./paper --project paper --include-research-docs` también indexa archivos de Stata (`.do`, `.ado`, `.mata`), R (`.R`, `.Rmd`), LaTeX (`.tex`, `.bib`, `.sty`), SQL (`.sql`) y Quarto (`.qmd`) como texto UTF-8, sin ejecutarlos. Las extensiones se reconocen sin distinguir mayúsculas y minúsculas. Se conservan las rutas y los números de línea. Revisa la carpeta antes de indexarla, especialmente los volcados SQL.
+
+Usa `"include_research_docs": true` en `POST /v1/index` o, junto con `"index_root": true`, en `POST /v1/projects` o la herramienta MCP `upsert_project`. Repite la opción en cada escaneo. Un escaneo completo sin ella retira estos archivos del índice. El seguimiento en tiempo real sigue limitado al código.
+
 ## Más información
 
 La referencia técnica completa (rutas HTTP, variables de entorno, detalles de `integrate` y tablas completas de benchmarks) está en [README.md](README.md) (inglés), [CHANGELOG.md](CHANGELOG.md) y en el [dossier interactivo](https://jonidimo.github.io/sfoltire/) (`ES`/`EN`/`PT`/`ZH`).

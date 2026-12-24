@@ -146,6 +146,10 @@ docker compose up -d
 sfoltire serve | migrate | doctor | init | integrate | index | watch | mcp | query | bench | hygiene | gc
 ```
 
+`sfoltire index ./paper --project paper --include-research-docs` 还会将 Stata（`.do`、`.ado`、`.mata`）、R（`.R`、`.Rmd`）、LaTeX（`.tex`、`.bib`、`.sty`）、SQL（`.sql`）和 Quarto（`.qmd`）文件作为 UTF-8 文本编入索引。扩展名不区分大小写。搜索结果保留原始路径和行号。索引过程不会执行文件。请先检查目录中是否有敏感内容，尤其是 SQL 转储文件。
+
+使用 `POST /v1/index` 时设置 `"include_research_docs": true`。使用 `POST /v1/projects` 或 MCP 工具 `upsert_project` 时还需设置 `"index_root": true`。每次扫描都需启用此选项，否则全量扫描会从索引中移除这些研究文件。实时监控仍仅适用于代码文件。
+
 ## 更多信息
 
 完整技术参考（HTTP 路由、环境变量、`integrate` 细节与基准表）请参见 [README.md](README.md)（英文）、[CHANGELOG.md](CHANGELOG.md) 以及四语[交互式报告](https://jonidimo.github.io/sfoltire/)。

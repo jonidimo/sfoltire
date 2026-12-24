@@ -993,6 +993,11 @@ pub struct UpsertProjectMcpInput {
     #[schemars(description = "Index root_path files now (requires allowed root)")]
     pub index_root: Option<bool>,
     #[serde(default)]
+    #[schemars(
+        description = "With index_root, also index Stata, R, LaTeX, SQL and Quarto files as text (default false)"
+    )]
+    pub include_research_docs: bool,
+    #[serde(default)]
     #[schemars(description = "Inline docs to chunk, graph-link, and embed")]
     pub documents: Option<Vec<McpDocInput>>,
     #[serde(default)]
@@ -1811,6 +1816,7 @@ impl SfoltireMcp {
                 source_kind: input.source_kind,
                 root_path: input.root_path,
                 index_root: input.index_root.unwrap_or(false),
+                include_research_docs: input.include_research_docs,
                 documents: docs,
                 embed: true,
                 async_embed: input.async_embed,
