@@ -2,6 +2,32 @@
 
 All notable changes to `sfoltire` are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.1] - 2026-12-27
+
+Patch & hardening release integrating community research-file indexing, per-model context ceiling resolution across cloud and local backends, live Web UI multi-upstream `.env` management, pre-storage secret redaction, Epistemic Blackboard UX upgrades, and quadrilingual (`es`/`en`/`pt`/`zh`) UI parity.
+
+### Added
+
+- **Opt-in Research File Indexing (`--include-research-docs`, PR #1)** — Thanks to **`@imr-git`** for `feat(indexer): add opt-in indexing for research files (#1)`! CLI (`sfoltire index --include-research-docs`), HTTP (`POST /v1/index`, `POST /v1/projects`), and MCP (`upsert_project`) now index Stata (`.do`, `.ado`, `.mata`), R (`.R`, `.Rmd`), LaTeX (`.tex`, `.bib`, `.sty`), SQL (`.sql`), and Quarto (`.qmd`) as UTF-8 prose while preserving paths and source line spans and keeping code symbols isolated from narrative document edges.
+- **Per-Model Upstream Context Resolution & Session Window Persistence (`010_session_max_ctx.sql`)** — Resolves ReFold watermarks, multimodal budgets, loop/rescue continuations (`JD-A-003`), and per-session `sessions.max_ctx_tokens` against the requested model's real window from `/v1/models` (`context_length` → `max_model_len` → `/meta/n_ctx` → `n_ctx`), skipping unloaded `null`/`0` entries and embedding models. Single-flight coalescing + full-body probe timeout (`JD-A-001`) protect against slow or broken upstreams.
+- **Live Multi-Upstream Management (`GET/POST /v1/upstreams`, `DELETE /v1/upstreams/{alias}`)** — Add, test, and remove `/u/<alias>/v1` upstreams directly from `Settings → Additional Upstreams (+ Add Upstream)` without editing `.env` by hand or restarting `sfoltire`. Atomically updates `.env` (`0600` permissions + non-clobbering `.env.bak` backup), hot-reloads in memory, degrades cleanly with a copyable masked `.env` snippet on read-only/Docker mounts, strictly rejects `default` / invalid charsets / `\r\n` injection, enforces `SFOLTIRE_API_TOKEN` on non-loopback binds, and **never** persists or echoes raw API keys in PostgreSQL or HTTP responses.
+- **Pre-Storage Secret & `<private>` Redaction (`sfoltire-core::redact`)** — Deterministic zero-copy-on-clean redactor applied before persisting to `messages` and `memory_blocks` (and before chunking embeddings) without mutating live pass-through to the LLM or SSE client: redacts `sk-*`, `sk-or-v1-*`, GitHub PATs, AWS access keys, `Authorization: Bearer ...`, PEM `PRIVATE KEY` blocks, and `<private>...</private>` tags to `[REDACTED]`.
+- **Automatic Retention Worker (`SFOLTIRE_RETENTION_DAYS`)** — Optional periodic garbage collection (`0` = off by default; `> 0` runs safe startup + daily cleanup using the same verified rules as `sfoltire gc --older-than N`).
+- **Epistemic Blackboard Audit UX** — Non-blocking `next_step_hint` when `report_fact` receives `CLAIMED` with free-form prose `evidence_ref` (guiding agents to `truth_adjudicate(op="dry_run" | "witness" | "challenge")`), plus a localized 1-click **`[Copy Refutation Prompt]`** button in the Truth dossier drawer (`#tab-truth`).
+- **Live Stream Phase & Token Telemetry + Offline Update Banner** — `/v1/activity` and `Streams LLM en Vuelo` now report live `received_tokens`, live `tok/s`, and generation `phase` (`prefill` / `thinking` / `content` / `tool_call`). Added a 100% offline dismissible version-update banner comparing `/health.version` against `localStorage.last_seen_version`, and added full **Português (`pt`)** to the embedded Web UI alongside `es`, `en`, and `zh`.
+- **Verified Claude Code Local Recipe & Dynamic Docker Container Name** — Updated `.env.example`, all four READMEs (`EN`/`ES`/`PT-BR`/`ZH`), and the Connect Clients modal with the verified local `~/.claude/settings.json` + Streamable HTTP MCP recipe, Google AI Studio `AQ.` OAuth key note, and real container `HOSTNAME` / `SFOLTIRE_CONTAINER_NAME` resolution in `/v1/runtime`.
+
+### Fixed & Hardened
+
+- **True `_MAX_CTX` Ceiling Precedence (`service.rs`)** — `model_max_ctx_for` / `resolve_model_ctx` now fetches the cached `/models` catalog first and applies `min(exact_catalog_ctx, alias_ceiling)` (falling back to conservative `min(catalog_min, alias_ceiling)` for unlisted models, never `p99`, and `alias_ceiling` alone only when the catalog is empty/unavailable), preventing smaller `4K`/`8K`/`32K`/`128K` models on OpenRouter from being inflated to `163840`.
+- **Global Indexer NUL-Byte & TOCTOU Hardening (`indexer.rs`)** — Rejects NUL (`0x00`) bytes across **all** recognized file types (code and prose), purges stale rows when a previously indexed file turns binary, replaces unbounded `metadata() -> fs::read()` with bounded `File::open + Read::take(max_file_bytes + 1)`, and verifies `watch::run`'s initial code-only full scan behavior on prior research entries.
+- **`GET /health` Unauthenticated `watch_roots` Omission** — Omits `watch_roots` completely from `/health` whenever `SFOLTIRE_API_TOKEN` is configured and the request is unauthenticated.
+- **Sessions UI & Blackboard Badge Polish** — Raised `/v1/sessions` limits (`200` default on `7d`/`All`, expandable to `500` via `Load more` with localized truncation notice), fixed `SAVED (%)` dilution on long monotonic sessions by computing live-window reduction `saved / (live + saved)`, synchronized table `⚡` badges with `Compactions (⚡)`, prevented `TOK/S` right-edge clipping with compact timestamps, and removed the duplicate `T0 · T0` tier prefix in the Blackboard dossier header.
+
+### Licensing
+
+- **`AGPL-3.0-only` remains active** across the workspace, embedded Web UI, and Windows system-tray companion (`crates/sfoltire-tray`).
+
 ## [0.2.0] - 2026-12-22
 
 Major release focused on lossless long-horizon compression on a single consumer GPU, deterministic epistemic adjudication, exhaustive counting, multi-upstream routing, and protocol breadth.
