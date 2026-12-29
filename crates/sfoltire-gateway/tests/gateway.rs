@@ -15759,3 +15759,747 @@ async fn sessions_limit_200_live_saved_pct_and_sse_activity_phase_telemetry(pool
     assert!(active_req["received_tokens"].as_u64().unwrap() >= 8);
     drop(req_guard);
 }
+
+fn build_mock_llama_tar_gz(binary_name: &str, script_bytes: &[u8]) -> Vec<u8> {
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    {
+        let mut tar_builder = tar::Builder::new(&mut gz);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(script_bytes.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        tar_builder
+            .append_data(
+                &mut header,
+                format!("llama-b99999/{binary_name}"),
+                script_bytes,
+            )
+            .expect("append mock llama-server to tar");
+        tar_builder.finish().expect("finish tar");
+    }
+    gz.finish().expect("finish gzip")
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn embedder_installer_enforces_docker_auth_allowlist_and_disk_ram_guards(pool: PgPool) {
+    use sfoltire_gateway::embedder_manager::EmbedderManagerOptions;
+
+    let scratch =
+        std::env::temp_dir().join(format!("sfoltire-emb-guards-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&scratch).unwrap();
+
+    // 1. Docker guard (`in_docker == true`): native presets MUST return HTTP 400.
+    let gw_docker = gateway(pool.clone());
+    gw_docker
+        .embedder_manager
+        .configure_for_tests(EmbedderManagerOptions {
+            exe_dir: scratch.join("exe"),
+            data_dir: scratch.join("data"),
+            in_docker_override: Some(true),
+            free_disk_mb_override: Some(10_240),
+            total_ram_mb_override: Some(16_384),
+            ..EmbedderManagerOptions::default()
+        });
+    let base_docker = spawn_router(gw_docker).await;
+    let client = reqwest::Client::new();
+
+    let st_docker: serde_json::Value = client
+        .get(format!("{base_docker}/v1/embedder/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st_docker["in_docker"], true);
+    assert_eq!(st_docker["ollama_detected"], false);
+
+    for preset in ["harrier-q4", "qwen3-q8", "bge-m3-q8", "ollama-qwen3"] {
+        let resp = client
+            .post(format!("{base_docker}/v1/embedder/install"))
+            .json(&serde_json::json!({ "preset": preset }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "Docker mode must reject preset {preset} with HTTP 400"
+        );
+    }
+
+    // 2. Non-loopback bind without SFOLTIRE_API_TOKEN:
+    //    (a) router without ConnectInfo (or non-loopback peer, even with spoofed X-Forwarded-For) -> 401
+    //    (b) router WITH `into_make_service_with_connect_info::<SocketAddr>()` hit from 127.0.0.1 -> allowed past auth!
+    let non_loop_cfg = Config {
+        project: "emb-auth".to_string(),
+        bind: "0.0.0.0:8083".parse().unwrap(),
+        api_token: None,
+        embed_enabled: false,
+        upstream_max_ctx: Some(0),
+        ..Config::default()
+    };
+    let gw_non_loop = Gateway::for_tests(non_loop_cfg, pool.clone());
+    gw_non_loop
+        .embedder_manager
+        .configure_for_tests(EmbedderManagerOptions {
+            exe_dir: scratch.join("exe2"),
+            data_dir: scratch.join("data2"),
+            in_docker_override: Some(false),
+            free_disk_mb_override: Some(900), // < 1536 MB triggers disk guard once past auth
+            total_ram_mb_override: Some(6_144), // < 8192 MB triggers low_ram_advisory
+            ..EmbedderManagerOptions::default()
+        });
+
+    // Without ConnectInfo -> treated as non-loopback peer -> 401 even with spoofed X-Forwarded-For.
+    let base_no_ci = spawn_router(gw_non_loop.clone()).await;
+    let spoofed = client
+        .post(format!("{base_no_ci}/v1/embedder/install"))
+        .header("X-Forwarded-For", "127.0.0.1")
+        .json(&serde_json::json!({ "preset": "harrier-q4" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spoofed.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // With real TCP `into_make_service_with_connect_info::<SocketAddr>()` from 127.0.0.1:
+    // passes auth and hits Guard 3 (low disk 900 MB < 1536 MB -> HTTP 400)!
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ci_addr = listener.local_addr().unwrap();
+    let app_ci = sfoltire_gateway::proxy::router(gw_non_loop.clone());
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app_ci.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let base_ci = format!("http://{ci_addr}");
+
+    let st_low_ram: serde_json::Value = client
+        .get(format!("{base_ci}/v1/embedder/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st_low_ram["free_disk_mb"], 900);
+    assert_eq!(st_low_ram["total_ram_mb"], 6144);
+    assert_eq!(st_low_ram["low_ram_advisory"], true);
+
+    let low_disk_resp = client
+        .post(format!("{base_ci}/v1/embedder/install"))
+        .json(&serde_json::json!({ "preset": "harrier-q4" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(low_disk_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let low_disk_json: serde_json::Value = low_disk_resp.json().await.unwrap();
+    assert!(low_disk_json["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("1536 MB"));
+
+    // Unknown preset -> HTTP 400.
+    let bad_preset = client
+        .post(format!("{base_ci}/v1/embedder/install"))
+        .json(&serde_json::json!({ "preset": "https://evil.example/model.gguf" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_preset.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn embedder_installer_enforces_single_flight_409_and_cancel_removes_part_files(pool: PgPool) {
+    use sfoltire_gateway::embedder_manager::EmbedderManagerOptions;
+
+    let scratch =
+        std::env::temp_dir().join(format!("sfoltire-emb-cancel-{}", uuid::Uuid::new_v4()));
+    let exe_dir = scratch.join("exe");
+    let data_dir = scratch.join("data");
+    std::fs::create_dir_all(&exe_dir).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    // Place a pre-existing dummy llama-server binary in `<exe_dir>/llama` so the test
+    // enters the GGUF model download stream immediately.
+    let llama_dir = exe_dir.join("llama");
+    std::fs::create_dir_all(&llama_dir).unwrap();
+    let bin_name = if cfg!(windows) {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    };
+    let fake_bin = llama_dir.join(bin_name);
+    std::fs::write(&fake_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let hub_mock = MockServer::start().await;
+    let fake_gguf = vec![0x42u8; 64 * 1024];
+    let fake_sha = hex::encode(Sha256::digest(&fake_gguf));
+
+    Mock::given(method("GET"))
+        .and(path("/api/models/SuperPauly/harrier-oss-v1-0.6b-gguf"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "siblings": [{
+                "rfilename": "harrier-oss-v1-0.6B-Q4_K_M.gguf",
+                "size": fake_gguf.len(),
+                "lfs": { "sha256": fake_sha }
+            }]
+        })))
+        .mount(&hub_mock)
+        .await;
+
+    // Slow response (4s delay) so the download remains in-flight for 409 + cancel testing.
+    Mock::given(method("GET"))
+        .and(path(
+            "/SuperPauly/harrier-oss-v1-0.6b-gguf/resolve/main/harrier-oss-v1-0.6B-Q4_K_M.gguf",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(4))
+                .set_body_bytes(fake_gguf),
+        )
+        .mount(&hub_mock)
+        .await;
+
+    let gw = gateway(pool);
+    gw.embedder_manager
+        .configure_for_tests(EmbedderManagerOptions {
+            exe_dir: exe_dir.clone(),
+            data_dir: data_dir.clone(),
+            huggingface_base_url: hub_mock.uri(),
+            in_docker_override: Some(false),
+            free_disk_mb_override: Some(8_192),
+            skip_system_llama_lookup: true,
+            allow_loopback_http_for_tests: true,
+            ..EmbedderManagerOptions::default()
+        });
+    let base = spawn_router(gw).await;
+    let client = reqwest::Client::new();
+
+    let first = client
+        .post(format!("{base}/v1/embedder/install"))
+        .json(&serde_json::json!({ "preset": "harrier-q4" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), reqwest::StatusCode::ACCEPTED);
+
+    // Concurrent second install MUST fail with 409 Conflict.
+    let second = client
+        .post(format!("{base}/v1/embedder/install"))
+        .json(&serde_json::json!({ "preset": "qwen3-q8" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), reqwest::StatusCode::CONFLICT);
+
+    // Cancel in-flight download and confirm zero `.part` files survive.
+    let cancel_res: serde_json::Value = client
+        .post(format!("{base}/v1/embedder/cancel"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cancel_res["canceled"], true);
+    assert_eq!(cancel_res["state"], "canceled");
+
+    let models_dir = data_dir.join("models");
+    if models_dir.is_dir() {
+        for entry in std::fs::read_dir(&models_dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.ends_with(".part"),
+                "partial file must be cleaned up on cancel: {name}"
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn embedder_installer_verifies_sha256_writes_tray_embedder_json_avoids_double_spawn_backfills_and_reaps_child(
+    pool: PgPool,
+) {
+    use sfoltire_gateway::embedder_manager::{parse_embedder_json, EmbedderManagerOptions};
+
+    let scratch = std::env::temp_dir().join(format!("sfoltire-emb-e2e-{}", uuid::Uuid::new_v4()));
+    let exe_dir = scratch.join("exe");
+    let data_dir = scratch.join("data");
+    std::fs::create_dir_all(&exe_dir).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    // Seed an unembedded memory_block (missing `memory_block_chunks`) so we can
+    // verify automatic 1024d backfill once `/health` answers 200!
+    let unembedded = block(
+        "test",
+        "prose",
+        "docs/arch.md",
+        "arch",
+        "sfoltire local 1024d automatic backfill verification block",
+        None,
+    );
+    let mut tx = pool.begin().await.unwrap();
+    store::upsert_memory_blocks(&mut *tx, std::slice::from_ref(&unembedded))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(store::count_embeddings(&pool, "test").await.unwrap(), 0);
+
+    // Mock 1024d embedder already listening on an ephemeral port (simulates real
+    // `llama-server`, whose `GET /health` returns `{"status":"ok"}` WITHOUT a `"model"`
+    // field and exposes model IDs on `GET /v1/models` — verifying `JD-C-001` & Guard 4!).
+    let mock_embedder = MockServer::start().await;
+    let embed_port = mock_embedder.address().port();
+    let vec_1024: Vec<f32> = (0..1024).map(|i| if i == 0 { 1.0 } else { 0.0 }).collect();
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "status": "ok"
+        })))
+        .mount(&mock_embedder)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "object": "list",
+            "data": [{ "id": "harrier-oss-v1-0.6B-Q4_K_M.gguf" }]
+        })))
+        .mount(&mock_embedder)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "object": "list",
+            "data": [{ "object": "embedding", "index": 0, "embedding": vec_1024 }]
+        })))
+        .mount(&mock_embedder)
+        .await;
+
+    // Build real `.tar.gz` CPU release archive + compute its real SHA-256 digest.
+    let bin_name = if cfg!(windows) {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    };
+    let tar_bytes = build_mock_llama_tar_gz(bin_name, b"#!/bin/sh\nsleep 30\n");
+    let tar_sha = hex::encode(Sha256::digest(&tar_bytes));
+
+    let gh_mock = MockServer::start().await;
+    let asset_name = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", _) => "llama-b99999-bin-win-cpu-x64.tar.gz",
+        ("macos", "aarch64") => "llama-b99999-bin-macos-arm64.tar.gz",
+        ("macos", _) => "llama-b99999-bin-macos-x64.tar.gz",
+        (_, "aarch64") => "llama-b99999-bin-ubuntu-arm64.tar.gz",
+        _ => "llama-b99999-bin-ubuntu-x64.tar.gz",
+    };
+
+    // Include CUDA/Vulkan/ROCm assets pointing to `/forbidden-gpu` (unmounted -> 404 if touched!).
+    Mock::given(method("GET"))
+        .and(path("/repos/ggml-org/llama.cpp/releases"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "tag_name": "b99999",
+                "assets": [
+                    {
+                        "name": "llama-b99999-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                        "browser_download_url": format!("{}/forbidden-gpu", gh_mock.uri()),
+                        "size": 99999
+                    },
+                    {
+                        "name": "llama-b99999-bin-win-vulkan-x64.zip",
+                        "browser_download_url": format!("{}/forbidden-gpu", gh_mock.uri()),
+                        "size": 99999
+                    },
+                    {
+                        "name": asset_name,
+                        "browser_download_url": format!("{}/downloads/{asset_name}", gh_mock.uri()),
+                        "size": tar_bytes.len(),
+                        "digest": format!("sha256:{tar_sha}")
+                    }
+                ]
+            }])),
+        )
+        .mount(&gh_mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(format!("/downloads/{asset_name}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(tar_bytes))
+        .mount(&gh_mock)
+        .await;
+
+    let hub_mock = MockServer::start().await;
+    let gguf_bytes = b"GGUF-mock-1024d-weights".to_vec();
+    let gguf_sha = hex::encode(Sha256::digest(&gguf_bytes));
+
+    // Phase A: Mount a WRONG sha256 first to prove SHA-256 tamper rejection!
+    let bad_hub = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/models/SuperPauly/harrier-oss-v1-0.6b-gguf"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "siblings": [{
+                "rfilename": "harrier-oss-v1-0.6B-Q4_K_M.gguf",
+                "size": gguf_bytes.len(),
+                "lfs": { "sha256": "0000000000000000000000000000000000000000000000000000000000000000" }
+            }]
+        })))
+        .mount(&bad_hub)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/SuperPauly/harrier-oss-v1-0.6b-gguf/resolve/main/harrier-oss-v1-0.6B-Q4_K_M.gguf",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(gguf_bytes.clone()))
+        .mount(&bad_hub)
+        .await;
+
+    let gw = gateway(pool.clone());
+    gw.embedder_manager
+        .configure_for_tests(EmbedderManagerOptions {
+            exe_dir: exe_dir.clone(),
+            data_dir: data_dir.clone(),
+            embedder_port: embed_port,
+            github_api_base_url: gh_mock.uri(),
+            huggingface_base_url: bad_hub.uri(),
+            in_docker_override: Some(false),
+            free_disk_mb_override: Some(16_384),
+            skip_system_llama_lookup: true,
+            allow_loopback_http_for_tests: true,
+            ..EmbedderManagerOptions::default()
+        });
+    let base = spawn_router(gw.clone()).await;
+    let client = reqwest::Client::new();
+
+    client
+        .post(format!("{base}/v1/embedder/install"))
+        .json(&serde_json::json!({ "preset": "harrier-q4" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    for _ in 0..40 {
+        let st: serde_json::Value = client
+            .get(format!("{base}/v1/embedder/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if st["state"] == "error" {
+            assert!(st["message"].as_str().unwrap().contains("SHA-256"));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!data_dir
+        .join("models")
+        .join("harrier-oss-v1-0.6B-Q4_K_M.gguf")
+        .exists());
+
+    // Phase B: Valid SHA-256 -> completes install, writes `<exe_dir>/embedder.json`,
+    // does NOT double-spawn since `embed_port` is already listening, enables vectors,
+    // and triggers automatic 1024d backfill!
+    Mock::given(method("GET"))
+        .and(path("/api/models/SuperPauly/harrier-oss-v1-0.6b-gguf"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "siblings": [{
+                "rfilename": "harrier-oss-v1-0.6B-Q4_K_M.gguf",
+                "size": gguf_bytes.len(),
+                "lfs": { "sha256": gguf_sha }
+            }]
+        })))
+        .mount(&hub_mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/SuperPauly/harrier-oss-v1-0.6b-gguf/resolve/main/harrier-oss-v1-0.6B-Q4_K_M.gguf",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(gguf_bytes))
+        .mount(&hub_mock)
+        .await;
+
+    gw.embedder_manager
+        .configure_for_tests(EmbedderManagerOptions {
+            exe_dir: exe_dir.clone(),
+            data_dir: data_dir.clone(),
+            embedder_port: embed_port,
+            github_api_base_url: gh_mock.uri(),
+            huggingface_base_url: hub_mock.uri(),
+            in_docker_override: Some(false),
+            free_disk_mb_override: Some(16_384),
+            skip_system_llama_lookup: true,
+            allow_loopback_http_for_tests: true,
+            ..EmbedderManagerOptions::default()
+        });
+
+    client
+        .post(format!("{base}/v1/embedder/install"))
+        .json(&serde_json::json!({ "preset": "harrier-q4" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let mut reached_ready = false;
+    for _ in 0..80 {
+        let st: serde_json::Value = client
+            .get(format!("{base}/v1/embedder/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if st["state"] == "ready" {
+            reached_ready = true;
+            break;
+        }
+        assert_ne!(st["state"], "error", "unexpected install error: {st}");
+        tokio::time::sleep(Duration::from_millis(75)).await;
+    }
+    assert!(reached_ready, "embedder install did not reach ready state");
+
+    // Port was already listening -> MUST NOT have double-spawned a child!
+    assert_eq!(gw.embedder_manager.managed_child_pid().await, None);
+
+    // `<exe_dir>/embedder.json` written and valid per tray schema!
+    let embedder_json_raw = std::fs::read_to_string(exe_dir.join("embedder.json"))
+        .expect("embedder.json must exist in exe_dir");
+    let parsed_desc = parse_embedder_json(&embedder_json_raw).expect("valid tray embedder.json");
+    assert_eq!(parsed_desc.port, embed_port);
+    assert!(parsed_desc.command.contains("llama-server"));
+    assert!(parsed_desc.args.contains(&"--embeddings".to_string()));
+    assert!(parsed_desc.args.contains(&"last".to_string()));
+
+    // Wait briefly for the spawned background backfill job to embed `unembedded`!
+    let mut backfilled = false;
+    for _ in 0..60 {
+        if store::count_embeddings(&pool, "test").await.unwrap_or(0) >= 1 {
+            backfilled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(75)).await;
+    }
+    assert!(
+        backfilled,
+        "missing memory_block_chunks must be auto-backfilled once embedder becomes ready"
+    );
+    assert!(gw.config().embed_enabled);
+    let tel = gw.embed_telemetry(false).await;
+    assert_eq!(
+        tel.resolved_model.as_deref(),
+        Some("harrier-oss-v1-0.6B-Q4_K_M.gguf")
+    );
+    assert_eq!(tel.space_signature.as_deref(), Some("harrier-oss-v1-0.6b"));
+
+    // Phase C (Unix): Verify actual child spawning on a free port + clean SIGTERM teardown on `gw.shutdown()`.
+    #[cfg(unix)]
+    {
+        let free_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let free_port = free_listener.local_addr().unwrap().port();
+        drop(free_listener);
+
+        let resume_cfg = Config {
+            embed_enabled: true,
+            embed_url: format!("http://127.0.0.1:{free_port}/v1"),
+            ..(*gw.config()).clone()
+        };
+        let free_desc =
+            sfoltire_gateway::embedder_manager::EmbedderJsonDescriptor::new_llama_server(
+                std::path::Path::new(&parsed_desc.command),
+                &data_dir.join("models/harrier-oss-v1-0.6B-Q4_K_M.gguf"),
+                free_port,
+                "last",
+            );
+        sfoltire_gateway::embedder_manager::write_embedder_json_atomic(
+            &exe_dir, &data_dir, &free_desc,
+        )
+        .unwrap();
+
+        gw.embedder_manager
+            .resume_saved_embedder_if_needed(&resume_cfg)
+            .await;
+        let spawned_pid = gw
+            .embedder_manager
+            .managed_child_pid()
+            .await
+            .expect("must spawn managed child when port is free");
+        assert!(spawned_pid > 0);
+
+        gw.shutdown().await;
+        assert_eq!(
+            gw.embedder_manager.managed_child_pid().await,
+            None,
+            "graceful shutdown must terminate and reap managed llama-server child"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn embedder_installer_ollama_qwen3_streams_pull_switches_settings_and_backfills(
+    pool: PgPool,
+) {
+    use sfoltire_gateway::embedder_manager::EmbedderManagerOptions;
+
+    let scratch =
+        std::env::temp_dir().join(format!("sfoltire-emb-ollama-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&scratch).unwrap();
+
+    let pending = block(
+        "test",
+        "prose",
+        "docs/ollama.md",
+        "ollama",
+        "verify ollama qwen3-embedding:0.6b streaming pull and automatic backfill",
+        None,
+    );
+    let mut tx = pool.begin().await.unwrap();
+    store::upsert_memory_blocks(&mut *tx, std::slice::from_ref(&pending))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let ollama_mock = MockServer::start().await;
+    let vec_1024: Vec<f32> = (0..1024).map(|i| if i == 1 { 1.0 } else { 0.0 }).collect();
+
+    Mock::given(method("GET"))
+        .and(path("/api/tags"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "models": []
+        })))
+        .mount(&ollama_mock)
+        .await;
+
+    let ndjson_pull = concat!(
+        "{\"status\":\"pulling manifest\"}\n",
+        "{\"status\":\"downloading\",\"total\":639150592,\"completed\":319575296}\n",
+        "{\"status\":\"downloading\",\"total\":639150592,\"completed\":639150592}\n",
+        "{\"status\":\"success\"}\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/api/pull"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(ndjson_pull))
+        .mount(&ollama_mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "object": "list",
+            "data": [{ "id": "qwen3-embedding:0.6b", "dimensions": 1024 }]
+        })))
+        .mount(&ollama_mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "object": "list",
+            "data": [{ "object": "embedding", "index": 0, "embedding": vec_1024 }]
+        })))
+        .mount(&ollama_mock)
+        .await;
+
+    let exe_dir = scratch.join("exe");
+    std::fs::create_dir_all(&exe_dir).unwrap();
+    // Seed a stale `embedder.json` to verify switching to `ollama-qwen3` cleans it up (`JD-C-004`).
+    std::fs::write(
+        exe_dir.join("embedder.json"),
+        r#"{"command":"llama-server","args":[],"port":8082}"#,
+    )
+    .unwrap();
+
+    let gw = gateway(pool.clone());
+    gw.embedder_manager
+        .configure_for_tests(EmbedderManagerOptions {
+            exe_dir: exe_dir.clone(),
+            data_dir: scratch.join("data"),
+            ollama_base_url: ollama_mock.uri(),
+            in_docker_override: Some(false),
+            free_disk_mb_override: Some(16_384),
+            allow_loopback_http_for_tests: true,
+            ..EmbedderManagerOptions::default()
+        });
+    let base = spawn_router(gw.clone()).await;
+    let client = reqwest::Client::new();
+
+    let st0: serde_json::Value = client
+        .get(format!("{base}/v1/embedder/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st0["ollama_detected"], true);
+
+    client
+        .post(format!("{base}/v1/embedder/install"))
+        .json(&serde_json::json!({ "preset": "ollama-qwen3" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let mut ready = false;
+    for _ in 0..60 {
+        let st: serde_json::Value = client
+            .get(format!("{base}/v1/embedder/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if st["state"] == "ready" {
+            ready = true;
+            break;
+        }
+        assert_ne!(st["state"], "error", "unexpected ollama error: {st}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ready);
+
+    let live_cfg = gw.config();
+    assert!(live_cfg.embed_enabled);
+    assert_eq!(live_cfg.embed_url, format!("{}/v1", ollama_mock.uri()));
+    assert_eq!(live_cfg.embed_model, "qwen3-embedding:0.6b");
+    assert!(
+        !exe_dir.join("embedder.json").exists(),
+        "switching to Ollama must remove stale native embedder.json"
+    );
+
+    let mut backfilled = false;
+    for _ in 0..60 {
+        if store::count_embeddings(&pool, "test").await.unwrap_or(0) >= 1 {
+            backfilled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(75)).await;
+    }
+    assert!(backfilled, "Ollama install must trigger automatic backfill");
+
+    let _ = std::fs::remove_dir_all(&scratch);
+}

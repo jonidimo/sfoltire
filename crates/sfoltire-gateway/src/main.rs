@@ -356,9 +356,14 @@ async fn run(cli: Cli) -> Result<i32, GatewayError> {
                 store::migrate(&pool).await?;
             }
             let gateway = Gateway::connect(cfg.clone()).await?;
+            gateway
+                .embedder_manager
+                .resume_saved_embedder_if_needed(&gateway.config())
+                .await;
             if let Err(e) = gateway.reconcile_embed_space().await {
                 tracing::warn!(error = %e, "initial embed space reconciliation skipped");
             }
+            let readiness_handle = gateway.spawn_embed_readiness_watcher();
             let _retention_handle = sfoltire_gateway::db::gc::spawn_periodic_retention_gc(
                 gateway.pool.clone(),
                 gateway.config().retention_days,
@@ -413,10 +418,16 @@ async fn run(cli: Cli) -> Result<i32, GatewayError> {
                 watch_roots = ?gateway.watch_roots(),
                 "sfoltire listening"
             );
-            axum::serve(listener, app)
-                .with_graceful_shutdown(shutdown_signal())
-                .await
-                .map_err(|e| GatewayError::Config(format!("server error: {e}")))?;
+            let serve_res = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+            .map_err(|e| GatewayError::Config(format!("server error: {e}")));
+            readiness_handle.abort();
+            gateway.shutdown().await;
+            serve_res?;
         }
 
         Command::Index {

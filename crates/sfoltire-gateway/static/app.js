@@ -229,6 +229,39 @@ const I18N = {
     stream_phase_thinking: "razonando",
     stream_phase_content: "respondiendo",
     stream_phase_tool_call: "tool_call",
+    embed_inst_title: "Instalador Local de Embedder 1024d",
+    embed_inst_sub: "Descargá e iniciá un embedder local de 1024d verificado con progreso en vivo mientras sfoltire sigue activo.",
+    embed_inst_docker_title: "Servicio Embedder en Docker",
+    embed_inst_docker_note: "La descarga de binarios nativos está deshabilitada dentro de Docker. sfoltire inicia al instante en modo 3 patas y activa vectores 1024d + backfill automático apenas {{url}} responde saludable.",
+    embed_inst_docker_ready: "Saludable ({{model}})",
+    embed_inst_docker_starting: "Iniciando / cargando modelo…",
+    embed_inst_docker_disabled: "Vectores deshabilitados",
+    embed_inst_btn_ext_url: "Configurar URL externa",
+    embed_inst_btn_disable: "Deshabilitar vectores",
+    embed_inst_btn_install: "Instalar Embedder",
+    embed_inst_btn_switch: "Cambiar / Instalar Embedder",
+    embed_inst_btn_change: "Cambiar / Instalar otro",
+    embed_inst_btn_collapse: "Contraer",
+    embed_inst_active_row: "Embedder activo: {{model}} (1024d)",
+    embed_inst_btn_cancel: "Cancelar",
+    embed_inst_btn_show: "Mostrar instalador de Embedder 1024d",
+    embed_inst_dismiss: "Ocultar",
+    embed_inst_recommended: "Recomendado",
+    embed_inst_ollama_missing: "Ollama :11434 no detectado",
+    embed_inst_disk_badge: "Disco libre: {{gb}} GB",
+    embed_inst_low_disk: "Espacio en disco insuficiente ({{mb}} MB libres; se requieren al menos {{min}} MB).",
+    embed_inst_low_ram: "Menos de 8 GB de RAM detectados ({{gb}} GB) — se recomienda Harrier Q4 (~373 MB).",
+    embed_inst_state_idle: "LISTO PARA INSTALAR",
+    embed_inst_state_downloading: "DESCARGANDO",
+    embed_inst_state_extracting: "EXTRAYENDO",
+    embed_inst_state_starting: "INICIANDO",
+    embed_inst_state_ready: "ACTIVO",
+    embed_inst_state_error: "ERROR",
+    embed_inst_state_canceled: "CANCELADO",
+    embed_inst_ready_toast: "Embedder local 1024d activo; backfill en segundo plano iniciado.",
+    embed_inst_canceled_toast: "Descarga cancelada y archivos .part eliminados.",
+    embed_inst_disabled_toast: "Embedder vectorial deshabilitado (búsqueda léxica + AST de 3 patas activa).",
+    embed_inst_open_settings: "Abrir Configuración",
   },
   en: {
     tagline: "context gateway · 4-leg hybrid RAG · multi-agent blackboard",
@@ -451,6 +484,39 @@ const I18N = {
     stream_phase_thinking: "thinking",
     stream_phase_content: "content",
     stream_phase_tool_call: "tool_call",
+    embed_inst_title: "Local 1024d Embedder Installer",
+    embed_inst_sub: "Download and launch an allowlisted local 1024d embedder with live progress while sfoltire stays online.",
+    embed_inst_docker_title: "Docker Embedder Service",
+    embed_inst_docker_note: "Native binary downloads are disabled inside Docker. sfoltire starts immediately in 3-leg mode and activates 1024d vectors + auto-backfill as soon as {{url}} becomes healthy.",
+    embed_inst_docker_ready: "Healthy ({{model}})",
+    embed_inst_docker_starting: "Starting / loading weights…",
+    embed_inst_docker_disabled: "Vectors disabled",
+    embed_inst_btn_ext_url: "Configure External URL",
+    embed_inst_btn_disable: "Disable Vectors",
+    embed_inst_btn_install: "Install Embedder",
+    embed_inst_btn_switch: "Switch / Install Embedder",
+    embed_inst_btn_change: "Change / Install another",
+    embed_inst_btn_collapse: "Collapse",
+    embed_inst_active_row: "Active embedder: {{model}} (1024d)",
+    embed_inst_btn_cancel: "Cancel",
+    embed_inst_btn_show: "Show 1024d Embedder Installer",
+    embed_inst_dismiss: "Dismiss",
+    embed_inst_recommended: "Recommended",
+    embed_inst_ollama_missing: "Ollama :11434 not detected",
+    embed_inst_disk_badge: "Free disk: {{gb}} GB",
+    embed_inst_low_disk: "Insufficient free disk space ({{mb}} MB available; at least {{min}} MB required).",
+    embed_inst_low_ram: "Less than 8 GB RAM detected ({{gb}} GB) — Harrier Q4 (~373 MB) is recommended.",
+    embed_inst_state_idle: "IDLE",
+    embed_inst_state_downloading: "DOWNLOADING",
+    embed_inst_state_extracting: "EXTRACTING",
+    embed_inst_state_starting: "STARTING",
+    embed_inst_state_ready: "READY",
+    embed_inst_state_error: "ERROR",
+    embed_inst_state_canceled: "CANCELED",
+    embed_inst_ready_toast: "Local 1024d embedder is active; background backfill triggered.",
+    embed_inst_canceled_toast: "Embedder download canceled and partial .part files removed.",
+    embed_inst_disabled_toast: "Vector embedder disabled (3-leg lexical + AST search remains active).",
+    embed_inst_open_settings: "Open Settings",
   },
   pt: {
     tagline: "gateway de contexto · RAG híbrido de 4 pernas · quadro multi-agente",
@@ -672,6 +738,39 @@ const I18N = {
     stream_phase_thinking: "pensando",
     stream_phase_content: "respondendo",
     stream_phase_tool_call: "tool_call",
+    embed_inst_title: "Instalador Local de Embedder 1024d",
+    embed_inst_sub: "Baixe e inicie um embedder local de 1024d permitido com progresso ao vivo enquanto o sfoltire continua ativo.",
+    embed_inst_docker_title: "Serviço Embedder no Docker",
+    embed_inst_docker_note: "Downloads de binários nativos ficam desativados dentro do Docker. O sfoltire inicia imediatamente no modo 3 pernas e ativa vetores 1024d + backfill automático assim que {{url}} ficar saudável.",
+    embed_inst_docker_ready: "Saudável ({{model}})",
+    embed_inst_docker_starting: "Iniciando / carregando modelo…",
+    embed_inst_docker_disabled: "Vetores desativados",
+    embed_inst_btn_ext_url: "Configurar URL externa",
+    embed_inst_btn_disable: "Desativar vetores",
+    embed_inst_btn_install: "Instalar Embedder",
+    embed_inst_btn_switch: "Trocar / Instalar Embedder",
+    embed_inst_btn_change: "Alterar / Instalar outro",
+    embed_inst_btn_collapse: "Recolher",
+    embed_inst_active_row: "Embedder ativo: {{model}} (1024d)",
+    embed_inst_btn_cancel: "Cancelar",
+    embed_inst_btn_show: "Mostrar instalador de Embedder 1024d",
+    embed_inst_dismiss: "Ocultar",
+    embed_inst_recommended: "Recomendado",
+    embed_inst_ollama_missing: "Ollama :11434 não detectado",
+    embed_inst_disk_badge: "Disco livre: {{gb}} GB",
+    embed_inst_low_disk: "Espaço em disco insuficiente ({{mb}} MB disponíveis; mínimo de {{min}} MB necessário).",
+    embed_inst_low_ram: "Menos de 8 GB de RAM detectados ({{gb}} GB) — recomenda-se Harrier Q4 (~373 MB).",
+    embed_inst_state_idle: "PRONTO",
+    embed_inst_state_downloading: "BAIXANDO",
+    embed_inst_state_extracting: "EXTRAINDO",
+    embed_inst_state_starting: "INICIANDO",
+    embed_inst_state_ready: "ATIVO",
+    embed_inst_state_error: "ERRO",
+    embed_inst_state_canceled: "CANCELADO",
+    embed_inst_ready_toast: "Embedder local 1024d ativo; backfill em segundo plano iniciado.",
+    embed_inst_canceled_toast: "Download cancelado e arquivos parciais .part removidos.",
+    embed_inst_disabled_toast: "Embedder vetorial desativado (busca léxica + AST de 3 pernas permanece ativa).",
+    embed_inst_open_settings: "Abrir Configurações",
   },
   zh: {
     tagline: "上下文网关 · 四路混合 RAG · 多智能体黑板",
@@ -894,6 +993,39 @@ const I18N = {
     stream_phase_thinking: "思考中",
     stream_phase_content: "输出中",
     stream_phase_tool_call: "工具调用",
+    embed_inst_title: "本地 1024d 向量模型安装器",
+    embed_inst_sub: "在 sfoltire 保持在线的同时，一键下载并启动白名单本地 1024d 嵌入服务（实时进度条）。",
+    embed_inst_docker_title: "Docker 向量嵌入服务",
+    embed_inst_docker_note: "Docker 容器内已禁用原生二进制下载。sfoltire 会立即以三路检索模式启动，并在 {{url}} 就绪后自动激活 1024d 向量检索与后台补全。",
+    embed_inst_docker_ready: "已就绪 ({{model}})",
+    embed_inst_docker_starting: "正在启动 / 加载权重…",
+    embed_inst_docker_disabled: "向量已禁用",
+    embed_inst_btn_ext_url: "配置外部 URL",
+    embed_inst_btn_disable: "禁用向量检索",
+    embed_inst_btn_install: "安装嵌入服务",
+    embed_inst_btn_switch: "切换 / 安装嵌入服务",
+    embed_inst_btn_change: "切换 / 安装其他",
+    embed_inst_btn_collapse: "收起",
+    embed_inst_active_row: "当前活跃向量服务：{{model}} (1024d)",
+    embed_inst_btn_cancel: "取消",
+    embed_inst_btn_show: "显示 1024d 向量安装器",
+    embed_inst_dismiss: "隐藏",
+    embed_inst_recommended: "推荐",
+    embed_inst_ollama_missing: "未检测到 Ollama :11434",
+    embed_inst_disk_badge: "可用磁盘：{{gb}} GB",
+    embed_inst_low_disk: "可用磁盘空间不足（当前 {{mb}} MB，至少需要 {{min}} MB）。",
+    embed_inst_low_ram: "检测到内存低于 8 GB（{{gb}} GB）—— 推荐使用 Harrier Q4（~373 MB）。",
+    embed_inst_state_idle: "待命",
+    embed_inst_state_downloading: "下载中",
+    embed_inst_state_extracting: "解压中",
+    embed_inst_state_starting: "启动中",
+    embed_inst_state_ready: "已就绪",
+    embed_inst_state_error: "错误",
+    embed_inst_state_canceled: "已取消",
+    embed_inst_ready_toast: "本地 1024d 向量服务已激活，已触发后台块补全。",
+    embed_inst_canceled_toast: "已取消下载并清理残留 .part 文件。",
+    embed_inst_disabled_toast: "已禁用向量嵌入（三路词法 + AST 图谱检索继续运行）。",
+    embed_inst_open_settings: "打开设置",
   },
 };
 
@@ -933,6 +1065,9 @@ const state = {
   cmpSessionsA: [],
   cmpSessionsB: [],
   failures: 0,
+  embedderStatus: null,
+  selectedEmbedPreset: localStorage.getItem("sfoltire.embedPreset") || "harrier-q4",
+  systemEmbedBannerDismissed: sessionStorage.getItem("sfoltire.hideSysEmbedBanner") === "1",
 };
 
 function t(key) {
@@ -4744,9 +4879,521 @@ async function jumpToProjectBlocks(project) {
 }
 
 async function refreshSystem() {
-  const data = await api("/v1/activity");
+  const [data, embStatus] = await Promise.all([
+    api("/v1/activity"),
+    api("/v1/embedder/status").catch(() => null),
+  ]);
   state.activity = data;
+  if (embStatus) state.embedderStatus = embStatus;
   renderSystem();
+}
+
+let embedderPollTimer = null;
+let systemBannerWidget = null;
+const embedderStatusListeners = new Set();
+
+function pruneDetachedEmbedderListeners() {
+  for (const fn of Array.from(embedderStatusListeners)) {
+    if (typeof fn._isDetached === "function" && fn._isDetached()) {
+      embedderStatusListeners.delete(fn);
+    }
+  }
+}
+
+function notifyEmbedderListeners() {
+  pruneDetachedEmbedderListeners();
+  for (const fn of Array.from(embedderStatusListeners)) {
+    try {
+      fn(state.embedderStatus);
+    } catch {
+      // ignore detached listener errors
+    }
+  }
+}
+
+function isEmbedderInstallActive(st) {
+  const s = String(st?.state || "");
+  return s === "downloading" || s === "extracting" || s === "starting";
+}
+
+function stopEmbedderPolling() {
+  if (embedderPollTimer !== null) {
+    window.clearTimeout(embedderPollTimer);
+    embedderPollTimer = null;
+  }
+}
+
+function ensureEmbedderPolling() {
+  if (embedderPollTimer !== null) return;
+  const step = async () => {
+    embedderPollTimer = null;
+    if (document.hidden) {
+      if (isEmbedderInstallActive(state.embedderStatus)) {
+        embedderPollTimer = window.setTimeout(step, 2000);
+      }
+      return;
+    }
+    const prevState = state.embedderStatus?.state;
+    try {
+      const next = await background(() => api("/v1/embedder/status"));
+      state.embedderStatus = next;
+      notifyEmbedderListeners();
+      if (prevState && prevState !== "ready" && next.state === "ready" && isEmbedderInstallActive({ state: prevState })) {
+        toast(t("embed_inst_ready_toast"));
+        refreshStatus().catch(() => {});
+        if ($("#tab-system")?.classList.contains("active")) {
+          refreshSystem().catch(() => {});
+        }
+      }
+      if (isEmbedderInstallActive(next) && !(next.in_docker && next.state === "starting")) {
+        embedderPollTimer = window.setTimeout(step, 900);
+      }
+    } catch {
+      // stop fast loop on transient error
+    }
+  };
+  embedderPollTimer = window.setTimeout(step, 700);
+}
+
+function createEmbedderInstallerWidget(opts = {}) {
+  const subtleSystem = Boolean(opts.subtleSystem);
+  const root = h("div", {});
+  let wasConnected = false;
+  let prevObservedState = state.embedderStatus?.state || null;
+  let expandedWhileHealthy = false;
+  let hiddenInSettings =
+    !subtleSystem && localStorage.getItem("sfoltire.hideSettingsEmbedCard") === "1";
+
+  const disableVectorsNow = async () => {
+    await api("/v1/settings", {
+      method: "POST",
+      body: JSON.stringify({ embed_enabled: false }),
+    });
+    if (opts.inEmbedEn) opts.inEmbedEn.checked = false;
+    toast(t("embed_inst_disabled_toast"));
+    const fresh = await api("/v1/embedder/status").catch(() => null);
+    if (fresh) state.embedderStatus = fresh;
+    notifyEmbedderListeners();
+    refreshStatus().catch(() => {});
+    if ($("#tab-system")?.classList.contains("active")) refreshSystem().catch(() => {});
+  };
+
+  const renderCard = (st) => {
+    if (root.isConnected) {
+      wasConnected = true;
+    } else if (wasConnected) {
+      embedderStatusListeners.delete(renderCard);
+      return;
+    }
+    if (!st) {
+      root.replaceChildren();
+      return;
+    }
+    const active = isEmbedderInstallActive(st) && !st.in_docker;
+    if (active) hiddenInSettings = false;
+
+    const transitionedToReady =
+      prevObservedState &&
+      prevObservedState !== "ready" &&
+      isEmbedderInstallActive({ state: prevObservedState }) &&
+      st.state === "ready";
+    prevObservedState = st.state || null;
+
+    if (transitionedToReady) {
+      expandedWhileHealthy = false;
+      if (st.preset && opts.inEmbedUrl) {
+        if (st.embed_url) opts.inEmbedUrl.value = st.embed_url;
+        if (opts.inEmbedEn) opts.inEmbedEn.checked = true;
+        if (opts.inEmbedModel) {
+          opts.inEmbedModel.value =
+            st.preset === "ollama-qwen3" ? "qwen3-embedding:0.6b" : "auto";
+        }
+      }
+    }
+
+    if (!subtleSystem && hiddenInSettings) {
+      root.replaceChildren(
+        h(
+          "div",
+          { class: "row mb-14" },
+          h(
+            "button",
+            {
+              type: "button",
+              class: "sm",
+              onclick: () => {
+                hiddenInSettings = false;
+                localStorage.removeItem("sfoltire.hideSettingsEmbedCard");
+                renderCard(state.embedderStatus || st);
+              },
+            },
+            t("embed_inst_btn_show")
+          )
+        )
+      );
+      return;
+    }
+
+    const freeGb = st.free_disk_mb != null ? (Number(st.free_disk_mb) / 1024).toFixed(1) : null;
+    const hasHealthyEmbedder = Boolean(
+      (st.embedder_ok && st.embed_enabled !== false) || st.state === "ready"
+    );
+    const activeModelLabel =
+      st.model_id ||
+      state.health?.embedding?.resolved_model ||
+      state.health?.embedding?.model ||
+      "1024d";
+    const shouldCollapseHealthy =
+      hasHealthyEmbedder &&
+      !active &&
+      st.state !== "error" &&
+      st.state !== "canceled" &&
+      !expandedWhileHealthy;
+
+    if (shouldCollapseHealthy) {
+      const statusText =
+        t("embed_inst_active_row").replace("{{model}}", activeModelLabel) +
+        (freeGb ? " · " + t("embed_inst_disk_badge").replace("{{gb}}", freeGb) : "");
+      root.replaceChildren(
+        h(
+          "div",
+          {
+            class:
+              "embed-installer-card compact-ready" +
+              (subtleSystem ? " subtle-system" : ""),
+          },
+          h(
+            "div",
+            { class: "embed-compact-status" },
+            h("span", { class: "embed-live-dot", "aria-hidden": "true" }, "●"),
+            h("span", {}, statusText)
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              class: "sm",
+              onclick: () => {
+                expandedWhileHealthy = true;
+                renderCard(state.embedderStatus || st);
+              },
+            },
+            t("embed_inst_btn_change")
+          )
+        )
+      );
+      return;
+    }
+
+    const stateKey = "embed_inst_state_" + String(st.state || "idle");
+    const stateLabel = I18N.es[stateKey] ? t(stateKey) : String(st.state || "idle").toUpperCase();
+    const stateTone =
+      st.state === "ready"
+        ? "assistant"
+        : st.state === "error"
+          ? "tool"
+          : active
+            ? "user"
+            : "pruned";
+
+    const collapseBtn =
+      hasHealthyEmbedder && !active
+        ? h(
+            "button",
+            {
+              type: "button",
+              class: "sm",
+              onclick: () => {
+                expandedWhileHealthy = false;
+                renderCard(state.embedderStatus || st);
+              },
+            },
+            t("embed_inst_btn_collapse")
+          )
+        : null;
+
+    const dismissBtn = h(
+      "button",
+      {
+        type: "button",
+        class: "sm",
+        title: t("embed_inst_dismiss"),
+        disabled: active,
+        onclick: () => {
+          if (subtleSystem) {
+            state.systemEmbedBannerDismissed = true;
+            sessionStorage.setItem("sfoltire.hideSysEmbedBanner", "1");
+            if (opts.onDismiss) opts.onDismiss();
+          } else {
+            hiddenInSettings = true;
+            localStorage.setItem("sfoltire.hideSettingsEmbedCard", "1");
+            renderCard(st);
+          }
+        },
+      },
+      "×"
+    );
+    const headControls = h("div", { class: "row" }, collapseBtn, dismissBtn);
+
+    if (st.in_docker) {
+      const dockerReady = Boolean(st.embedder_ok && st.embed_enabled);
+      const statusBadgeText = !st.embed_enabled
+        ? t("embed_inst_docker_disabled")
+        : dockerReady
+          ? t("embed_inst_docker_ready").replace("{{model}}", st.model_id || "1024d")
+          : t("embed_inst_docker_starting");
+      const actions = [];
+      if (opts.inEmbedUrl) {
+        actions.push(
+          h(
+            "button",
+            {
+              type: "button",
+              class: "sm",
+              onclick: () => {
+                opts.inEmbedUrl.focus();
+                opts.inEmbedUrl.select();
+              },
+            },
+            t("embed_inst_btn_ext_url")
+          )
+        );
+      } else {
+        actions.push(
+          h(
+            "button",
+            {
+              type: "button",
+              class: "sm",
+              onclick: () => openSettingsModal().catch(report),
+            },
+            t("embed_inst_open_settings")
+          )
+        );
+      }
+      if (st.embed_enabled) {
+        actions.push(
+          h(
+            "button",
+            {
+              type: "button",
+              class: "sm danger",
+              onclick: () => disableVectorsNow().catch(report),
+            },
+            t("embed_inst_btn_disable")
+          )
+        );
+      }
+
+      root.replaceChildren(
+        h(
+          "div",
+          { class: "embed-installer-card" + (subtleSystem ? " subtle-system" : "") },
+          h(
+            "div",
+            { class: "embed-installer-head" },
+            h(
+              "div",
+              { class: "embed-installer-title" },
+              h("span", {}, t("embed_inst_docker_title")),
+              badge(statusBadgeText, dockerReady ? "assistant" : st.embed_enabled ? "user" : "pruned"),
+              st.embed_url ? h("span", { class: "mono muted" }, st.embed_url) : null
+            ),
+            headControls
+          ),
+          h(
+            "p",
+            { class: "muted" },
+            t("embed_inst_docker_note").replace("{{url}}", st.embed_url || "http://embedder:8082")
+          ),
+          h("div", { class: "row" }, ...actions)
+        )
+      );
+      return;
+    }
+
+    const models = Array.isArray(st.allowlisted_models) ? st.allowlisted_models : [];
+    if (
+      state.selectedEmbedPreset === "ollama-qwen3" &&
+      !st.ollama_detected &&
+      !active
+    ) {
+      state.selectedEmbedPreset = "harrier-q4";
+    }
+    const minDisk = Number(st.min_required_disk_mb || 1536);
+    const lowDisk = st.free_disk_mb != null && Number(st.free_disk_mb) < minDisk;
+    const ramGb = st.total_ram_mb != null ? (Number(st.total_ram_mb) / 1024).toFixed(1) : null;
+
+    const presetButtons = models.map((m) => {
+      const unavailableOllama = Boolean(m.requires_ollama && !st.ollama_detected);
+      const isSelected = state.selectedEmbedPreset === m.preset;
+      return h(
+        "button",
+        {
+          type: "button",
+          class: "embed-preset-option" + (isSelected ? " selected" : ""),
+          disabled: active || unavailableOllama,
+          onclick: () => {
+            state.selectedEmbedPreset = m.preset;
+            localStorage.setItem("sfoltire.embedPreset", m.preset);
+            renderCard(st);
+          },
+        },
+        h(
+          "div",
+          { class: "embed-preset-top" },
+          h("span", { class: "embed-preset-name" }, m.label)
+        ),
+        h(
+          "div",
+          { class: "embed-preset-badges" },
+          m.recommended ? badge("★ " + t("embed_inst_recommended"), "assistant") : null,
+          badge(`~${num(m.approx_size_mb)} MB`, "user"),
+          badge(`${m.dim || 1024}d · ${m.pooling}`),
+          unavailableOllama ? badge(t("embed_inst_ollama_missing"), "tool") : null
+        )
+      );
+    });
+
+    const dlMb = (Number(st.bytes_downloaded || 0) / (1024 * 1024)).toFixed(1);
+    const totMb = (Number(st.bytes_total || 0) / (1024 * 1024)).toFixed(1);
+    const pctNum = Math.max(0, Math.min(100, Number(st.pct || 0)));
+    const showProgress =
+      active ||
+      st.state === "error" ||
+      st.state === "canceled" ||
+      (st.state === "ready" && Boolean(st.preset));
+
+    const progressNode = showProgress
+      ? h(
+          "div",
+          { class: "embed-progress-wrap" },
+          h(
+            "div",
+            { class: "embed-progress-bar" },
+            h("i", { style: `width:${pctNum.toFixed(1)}%` })
+          ),
+          h(
+            "div",
+            { class: "embed-progress-meta" },
+            h("span", { class: st.state === "error" ? "bad-text" : "" }, st.message || stateLabel),
+            Number(st.bytes_total || 0) > 0
+              ? h("span", { class: "mono" }, `${dlMb} / ${totMb} MB (${pctNum.toFixed(1)}%)`)
+              : h("span", { class: "mono" }, `${pctNum.toFixed(1)}%`)
+          )
+        )
+      : null;
+
+    const installBtn = h(
+      "button",
+      {
+        type: "button",
+        class: "primary",
+        disabled: active || lowDisk,
+        onclick: async () => {
+          installBtn.disabled = true;
+          try {
+            await api("/v1/embedder/install", {
+              method: "POST",
+              body: JSON.stringify({ preset: state.selectedEmbedPreset }),
+            });
+            const fresh = await api("/v1/embedder/status");
+            state.embedderStatus = fresh;
+            notifyEmbedderListeners();
+            ensureEmbedderPolling();
+          } catch (err) {
+            installBtn.disabled = false;
+            report(err);
+          }
+        },
+      },
+      t(hasHealthyEmbedder ? "embed_inst_btn_switch" : "embed_inst_btn_install")
+    );
+
+    const cancelBtn = active
+      ? h(
+          "button",
+          {
+            type: "button",
+            class: "danger",
+            onclick: async () => {
+              cancelBtn.disabled = true;
+              try {
+                await api("/v1/embedder/cancel", { method: "POST" });
+                stopEmbedderPolling();
+                toast(t("embed_inst_canceled_toast"));
+                const fresh = await api("/v1/embedder/status");
+                state.embedderStatus = fresh;
+                notifyEmbedderListeners();
+              } catch (err) {
+                report(err);
+              }
+            },
+          },
+          t("embed_inst_btn_cancel")
+        )
+      : null;
+
+    root.replaceChildren(
+      h(
+        "div",
+        { class: "embed-installer-card" + (subtleSystem ? " subtle-system" : "") },
+        h(
+          "div",
+          { class: "embed-installer-head" },
+          h(
+            "div",
+            { class: "embed-installer-title" },
+            h("span", {}, t("embed_inst_title")),
+            badge(stateLabel, stateTone),
+            freeGb ? badge(t("embed_inst_disk_badge").replace("{{gb}}", freeGb)) : null
+          ),
+          headControls
+        ),
+        h("p", { class: "muted" }, t("embed_inst_sub")),
+        st.low_ram_advisory && ramGb
+          ? h("div", { class: "hint-box warn" }, t("embed_inst_low_ram").replace("{{gb}}", ramGb))
+          : null,
+        lowDisk
+          ? h(
+              "div",
+              { class: "hint-box bad" },
+              t("embed_inst_low_disk")
+                .replace("{{mb}}", num(st.free_disk_mb))
+                .replace("{{min}}", num(minDisk))
+            )
+          : null,
+        h("div", { class: "embed-preset-grid" }, ...presetButtons),
+        progressNode,
+        h("div", { class: "row" }, installBtn, cancelBtn)
+      )
+    );
+  };
+
+  renderCard._isDetached = () => wasConnected && !root.isConnected;
+  pruneDetachedEmbedderListeners();
+  embedderStatusListeners.add(renderCard);
+  queueMicrotask(() => {
+    if (root.isConnected) {
+      wasConnected = true;
+    }
+  });
+  if (state.embedderStatus) {
+    renderCard(state.embedderStatus);
+  }
+  if (!opts.skipAutoFetch) {
+    api("/v1/embedder/status")
+      .then((fresh) => {
+        state.embedderStatus = fresh;
+        renderCard(fresh);
+        if (isEmbedderInstallActive(fresh) && !fresh.in_docker) {
+          ensureEmbedderPolling();
+        }
+      })
+      .catch(() => {});
+  }
+
+  return { root, renderCard };
 }
 
 function renderSystem() {
@@ -4756,6 +5403,38 @@ function renderSystem() {
   const up = data.upstream || {};
   const pg = data.postgres || {};
   const gw = data.gateway || {};
+
+  const sysBannerHost = $("#system-embedder-banner");
+  if (sysBannerHost) {
+    const st = state.embedderStatus;
+    const activelyInstalling = isEmbedderInstallActive(st) && !st?.in_docker;
+    const shouldShowBanner =
+      activelyInstalling ||
+      (!emb.ok && !state.systemEmbedBannerDismissed && (!st || st.embed_enabled !== false));
+    if (shouldShowBanner && st) {
+      sysBannerHost.hidden = false;
+      if (!systemBannerWidget || !systemBannerWidget.root.isConnected) {
+        systemBannerWidget = createEmbedderInstallerWidget({
+          subtleSystem: true,
+          skipAutoFetch: true,
+          onDismiss: () => {
+            sysBannerHost.hidden = true;
+            sysBannerHost.replaceChildren();
+            systemBannerWidget = null;
+            pruneDetachedEmbedderListeners();
+          },
+        });
+        sysBannerHost.replaceChildren(systemBannerWidget.root);
+      } else {
+        systemBannerWidget.renderCard(st);
+      }
+    } else {
+      sysBannerHost.hidden = true;
+      sysBannerHost.replaceChildren();
+      systemBannerWidget = null;
+      pruneDetachedEmbedderListeners();
+    }
+  }
 
   const cardsHost = $("#system-cards");
   if (cardsHost) {
@@ -5348,6 +6027,12 @@ async function openSettingsModal() {
       "div",
       { class: "settings-section" },
       h("h3", {}, "1. LAN / Local Service Connections"),
+      createEmbedderInstallerWidget({
+        subtleSystem: false,
+        inEmbedUrl,
+        inEmbedModel,
+        inEmbedEn,
+      }).root,
       h("p", { class: "muted settings-note" }, t("settings_db_note")),
       h(
         "div",

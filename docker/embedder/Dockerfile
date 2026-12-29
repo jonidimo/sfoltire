@@ -10,7 +10,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 RUN apt-get update \
     && apt-get install -y --no-install-recommends curl ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && pip install --no-cache-dir numpy onnxruntime tokenizers huggingface_hub \
+    && pip install --no-cache-dir \
+        "numpy>=1.26,<3" \
+        "onnxruntime>=1.19,<2" \
+        "tokenizers>=0.20,<1.0" \
+        "huggingface_hub>=0.25,<3" \
     && useradd --uid 10001 --create-home --shell /usr/sbin/nologin embedder \
     && mkdir -p /app /data/hf \
     && chown -R embedder:embedder /app /data

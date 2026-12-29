@@ -1724,6 +1724,7 @@ function Install-DockerStack {
     Write-Info 'pulling images; the first boot downloads ~373 MB of Harrier-0.6B ONNX weights'
     Push-Location $DataDir
     try {
+        $null = Invoke-NativeQuiet { & docker compose pull }
         & docker compose up -d
         if ($LASTEXITCODE -ne 0) {
             Write-Warn 'docker compose up failed; check Docker Desktop / Engine'

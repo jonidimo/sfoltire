@@ -311,6 +311,18 @@ impl ActivityRegistry {
             .unwrap_or(0)
     }
 
+    /// True when at least one background job with `kind` is currently `"running"`.
+    pub fn has_active_job_kind(&self, kind: &str) -> bool {
+        self.inner
+            .jobs
+            .lock()
+            .map(|jobs| {
+                jobs.iter()
+                    .any(|j| j.view.status == "running" && j.view.kind == kind)
+            })
+            .unwrap_or(false)
+    }
+
     pub fn snapshot(&self) -> InProcessActivitySnapshot {
         let active_requests = self
             .inner

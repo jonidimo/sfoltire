@@ -159,6 +159,8 @@ pub fn embed_space_signature(model_id: &str) -> String {
     let tail = trimmed.rsplit('/').next().unwrap_or(trimmed);
     let mut s = tail.to_ascii_lowercase();
     const QUANT_SUFFIXES: &[&str] = &[
+        ".gguf",
+        ".onnx",
         ":latest",
         ":fp16",
         ":bf16",
@@ -376,6 +378,18 @@ impl EmbedClient {
     fn set_last_error(&self, err: Option<String>) {
         if let Ok(mut g) = self.counters.last_error.write() {
             *g = err;
+        }
+    }
+
+    fn clear_transient_cold_start_error(&self, tel: &mut EmbedderTelemetry) {
+        let is_transient = tel.last_error.as_deref().is_some_and(|msg| {
+            msg.starts_with("request failed:")
+                || msg.starts_with("status 5")
+                || msg == "embedding request failed"
+        });
+        if is_transient {
+            self.set_last_error(None);
+            tel.last_error = None;
         }
     }
 
@@ -818,6 +832,57 @@ impl EmbedClient {
                     }
                 }
                 if tel.model.is_none() {
+                    let models_url = format!("{}/models", self.url.trim_end_matches("/embeddings"));
+                    if let Ok(m_resp) = self
+                        .http
+                        .get(&models_url)
+                        .timeout(Duration::from_millis(1500))
+                        .send()
+                        .await
+                    {
+                        if m_resp.status().is_success() {
+                            if let Ok(mv) = m_resp.json::<Value>().await {
+                                if let Some(entry) = mv
+                                    .get("data")
+                                    .and_then(Value::as_array)
+                                    .and_then(|a| select_models_entry(a, &self.configured_model))
+                                {
+                                    if let Some(id) = entry
+                                        .get("id")
+                                        .or_else(|| entry.get("model"))
+                                        .and_then(Value::as_str)
+                                    {
+                                        if !explicit {
+                                            self.set_resolved_model(id);
+                                            tel.model = Some(id.to_string());
+                                            tel.resolved_model = Some(id.to_string());
+                                            tel.model_family = Some(
+                                                EmbedModelFamily::from_model_id(id)
+                                                    .as_str()
+                                                    .to_string(),
+                                            );
+                                            tel.space_signature = Some(embed_space_signature(id));
+                                        }
+                                    }
+                                    if tel.native_dim.is_none() {
+                                        if let Some(nd) = entry
+                                            .get("dimensions")
+                                            .or_else(|| entry.get("dim"))
+                                            .and_then(Value::as_u64)
+                                            .map(|n| n as usize)
+                                        {
+                                            tel.native_dim = Some(nd);
+                                            self.counters
+                                                .native_dim
+                                                .store(nd as u64, Ordering::Relaxed);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if tel.model.is_none() {
                     if let Some((m, max_tok)) = self.probe_tei_info().await {
                         tel.max_tokens = tel.max_tokens.or(max_tok);
                         if !explicit {
@@ -830,6 +895,7 @@ impl EmbedClient {
                         }
                     }
                 }
+                self.clear_transient_cold_start_error(&mut tel);
                 if tel.last_error.is_some() {
                     tel.ok = false;
                 }
@@ -878,6 +944,7 @@ impl EmbedClient {
                         }
                     }
                 }
+                self.clear_transient_cold_start_error(&mut tel);
                 if tel.last_error.is_some() {
                     tel.ok = false;
                 }
@@ -885,6 +952,7 @@ impl EmbedClient {
         }
         if !tel.ok {
             if let Some((m, max_tok)) = self.probe_tei_info().await {
+                self.clear_transient_cold_start_error(&mut tel);
                 tel.ok = tel.last_error.is_none();
                 tel.max_tokens = tel.max_tokens.or(max_tok);
                 if !explicit {
@@ -1512,6 +1580,15 @@ mod tests {
             "harrier-oss-v1-0.6b"
         );
         assert_eq!(embed_space_signature("bge-m3_quantized:fp16"), "bge-m3");
+        assert_eq!(
+            embed_space_signature("harrier-oss-v1-0.6B-Q4_K_M.gguf"),
+            "harrier-oss-v1-0.6b"
+        );
+        assert_eq!(
+            embed_space_signature("Qwen3-Embedding-0.6B-Q8_0.gguf"),
+            "qwen3-embedding-0.6b"
+        );
+        assert_eq!(embed_space_signature("bge-m3-q8_0.gguf"), "bge-m3");
     }
 
     #[tokio::test]

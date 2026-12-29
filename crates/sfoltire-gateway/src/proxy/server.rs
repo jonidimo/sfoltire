@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::uri::PathAndQuery;
 use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
@@ -366,6 +366,9 @@ pub fn router(gateway: Gateway) -> Router {
         .route("/v1/settings/test", post(settings_test))
         .route("/v1/upstreams", get(upstreams_list).post(upstreams_upsert))
         .route("/v1/upstreams/{alias}", delete(upstreams_delete))
+        .route("/v1/embedder/status", get(embedder_status))
+        .route("/v1/embedder/install", post(embedder_install))
+        .route("/v1/embedder/cancel", post(embedder_cancel))
         .route("/v1/sessions", get(list_sessions).post(create_session))
         .route("/v1/sessions/clear", post(clear_sessions))
         .route("/v1/sessions/{id}", delete(delete_session))
@@ -1500,6 +1503,37 @@ async fn upstreams_delete(
     Path(alias): Path<String>,
 ) -> Result<Response, GatewayError> {
     let out = crate::upstreams::delete_upstream(&gw, &headers, &alias).await?;
+    Ok(Json(out).into_response())
+}
+
+async fn embedder_status(State(gw): State<Gateway>) -> Response {
+    Json(gw.embedder_manager.status_json(&gw).await).into_response()
+}
+
+async fn embedder_install(
+    State(gw): State<Gateway>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
+    Json(body): Json<crate::embedder_manager::InstallEmbedderRequest>,
+) -> Result<Response, GatewayError> {
+    let peer_addr = peer.map(|Extension(ConnectInfo(addr))| addr);
+    let out = gw
+        .embedder_manager
+        .start_install(&gw, &headers, peer_addr, body)
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(out)).into_response())
+}
+
+async fn embedder_cancel(
+    State(gw): State<Gateway>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
+) -> Result<Response, GatewayError> {
+    let peer_addr = peer.map(|Extension(ConnectInfo(addr))| addr);
+    let out = gw
+        .embedder_manager
+        .cancel_install(&gw, &headers, peer_addr)
+        .await?;
     Ok(Json(out).into_response())
 }
 

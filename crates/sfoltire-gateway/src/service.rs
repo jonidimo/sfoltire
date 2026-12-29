@@ -282,6 +282,8 @@ pub struct Gateway {
     pub(crate) responses_cache: ResponsesLruCache,
     /// Serializes `.env` + runtime upstream mutations (`POST`/`DELETE /v1/upstreams`).
     pub(crate) upstream_env_lock: Arc<tokio::sync::Mutex<()>>,
+    /// In-UI local 1024d embedder installer & supervisor (`/v1/embedder/*`).
+    pub embedder_manager: Arc<crate::embedder_manager::EmbedderManager>,
 }
 
 /// llama-server exposes `/props` with `build_info` and a `.gguf` model path;
@@ -349,6 +351,7 @@ impl Gateway {
             activity,
             responses_cache: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             upstream_env_lock: Arc::new(tokio::sync::Mutex::new(())),
+            embedder_manager: Arc::new(crate::embedder_manager::EmbedderManager::default()),
         }
     }
 
@@ -801,17 +804,23 @@ impl Gateway {
             .clone()
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
             .unwrap_or_default();
+        let invalidated = if sig.is_empty() {
+            0
+        } else {
+            store::sync_embed_space_signature(&self.pool, &sig).await?
+        };
+        if !self.activity.has_active_job_kind("reembed_1024d") {
+            if invalidated > 0 {
+                let _ = crate::indexer::spawn_reembed_job(self.clone(), None, true);
+            } else if store::has_blocks_needing_chunk_backfill(&self.pool)
+                .await
+                .unwrap_or(false)
+            {
+                let _ = crate::indexer::spawn_reembed_job(self.clone(), None, false);
+            }
+        }
         if sig.is_empty() {
             return Ok(0);
-        }
-        let invalidated = store::sync_embed_space_signature(&self.pool, &sig).await?;
-        if invalidated > 0 {
-            let _ = crate::indexer::spawn_reembed_job(self.clone(), None, true);
-        } else if store::has_blocks_needing_chunk_backfill(&self.pool)
-            .await
-            .unwrap_or(false)
-        {
-            let _ = crate::indexer::spawn_reembed_job(self.clone(), None, false);
         }
         // Ensure CSLS query bank is cached (1x per vector space, query register)
         // and backfill any NULL `hub_baseline` rows purely on CPU without
@@ -847,6 +856,55 @@ impl Gateway {
             });
         }
         Ok(invalidated)
+    }
+
+    /// Background watcher that monitors embedder health and automatically triggers
+    /// vector-space reconciliation + 1024d chunk backfill once an asynchronous
+    /// embedder (e.g. Docker `condition: service_started` or delayed host service)
+    /// transitions from offline to healthy.
+    pub fn spawn_embed_readiness_watcher(&self) -> tokio::task::JoinHandle<()> {
+        let gw = self.clone();
+        tokio::spawn(async move {
+            let mut was_ready = gw.embed_telemetry(false).await.ok;
+            loop {
+                let interval = if was_ready {
+                    Duration::from_secs(25)
+                } else {
+                    Duration::from_secs(4)
+                };
+                tokio::time::sleep(interval).await;
+                if gw.embed_client().is_none() {
+                    was_ready = false;
+                    continue;
+                }
+                let ok_now = gw.embed_telemetry(true).await.ok;
+                if ok_now && !was_ready {
+                    tracing::info!(
+                        embed_url = %gw.config().embed_url,
+                        "embedder became healthy; reconciling vector space and checking pending 1024d backfill"
+                    );
+                    match gw.reconcile_embed_space().await {
+                        Ok(_) => {
+                            was_ready = true;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "auto embed space reconciliation failed; will retry on next tick"
+                            );
+                        }
+                    }
+                } else {
+                    was_ready = ok_now;
+                }
+            }
+        })
+    }
+
+    /// Gracefully tear down any gateway-spawned local embedder child and cancel
+    /// in-flight embedder downloads.
+    pub async fn shutdown(&self) {
+        self.embedder_manager.shutdown().await;
     }
 
     pub async fn embed_telemetry(&self, force_live: bool) -> crate::embed::EmbedderTelemetry {

@@ -21,6 +21,7 @@ pub mod count_semantic;
 pub mod csls;
 pub mod db;
 pub mod embed;
+pub mod embedder_manager;
 pub mod error;
 pub mod indexer;
 pub mod integrate;

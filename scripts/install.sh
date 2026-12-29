@@ -2026,7 +2026,7 @@ install_docker_stack() {
 
   step_n 4 4 "Pull images & launch stack"
   info "pulling images (first boot downloads ~373 MB of Harrier-0.6B ONNX weights)"
-  ( cd "$DATA_DIR" && run_docker compose up -d ) || { warn "docker compose failed"; return 1; }
+  ( cd "$DATA_DIR" && { run_docker compose pull || true; } && run_docker compose up -d ) || { warn "docker compose failed"; return 1; }
   if wait_for_port 127.0.0.1 5433 30; then
     ok "PostgreSQL 17 + pgvector listening on :5433"
   else

@@ -65,6 +65,20 @@ notify = "9"
 
 rmcp = { version = "3", features = ["server", "macros", "schemars", "transport-io"] }
 
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+tar = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemInformation",
+] }
+
 [dev-dependencies]
 rand = "0.8"
 wiremock = "0.6"

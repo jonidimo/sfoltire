@@ -560,6 +560,43 @@ mod tests {
     }
 
     #[test]
+    fn embedder_config_parses_gateway_ui_installer_schema_parity() {
+        // Exact JSON structure written by `sfoltire_gateway::embedder_manager::EmbedderJsonDescriptor`.
+        let json = r#"{
+  "command": "C:/Apps/sfoltire/llama/llama-server.exe",
+  "args": [
+    "--model",
+    "C:/Apps/sfoltire/data/models/harrier-oss-v1-0.6B-Q4_K_M.gguf",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "8082",
+    "--embeddings",
+    "--pooling",
+    "last"
+  ],
+  "port": 8082
+}"#;
+        let config = parse_embedder_config(json).expect("gateway UI schema parses");
+        assert_eq!(config.command, "C:/Apps/sfoltire/llama/llama-server.exe");
+        assert_eq!(config.port, 8082);
+        assert_eq!(
+            config.args,
+            vec![
+                "--model",
+                "C:/Apps/sfoltire/data/models/harrier-oss-v1-0.6B-Q4_K_M.gguf",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8082",
+                "--embeddings",
+                "--pooling",
+                "last",
+            ]
+        );
+    }
+
+    #[test]
     fn status_line_marks_only_local_services() {
         assert_eq!(
             status_line("Online (:8083)", false, false),

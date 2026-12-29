@@ -29,5 +29,6 @@ COPY --from=builder /src/target/release/sfoltire /usr/local/bin/sfoltire
 USER sfoltire
 EXPOSE 8083
 ENV SFOLTIRE_BIND=0.0.0.0:8083
+ENV SFOLTIRE_IN_DOCKER=1
 ENTRYPOINT ["/usr/local/bin/sfoltire"]
 CMD ["serve"]

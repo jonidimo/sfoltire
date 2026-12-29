@@ -224,6 +224,47 @@ class EmbedderServerTests(unittest.TestCase):
         self.assertGreaterEqual(health["cache"]["hits"], 2)
         self.assertGreaterEqual(health["cache"]["memory_hits"], 2)
 
+    def test_tokenizer_adapter_supports_both_v0_and_v1_compiled_apis(self) -> None:
+        # 1. tokenizers 0.x API (`enable_truncation` + `no_padding`, no `.compile()`)
+        class FakeTokenizerV0:
+            def __init__(self) -> None:
+                self.trunc_max: int | None = None
+                self.padding_cleared = False
+
+            def enable_truncation(self, max_length: int) -> None:
+                self.trunc_max = max_length
+
+            def no_padding(self) -> None:
+                self.padding_cleared = True
+
+        tok_v0 = FakeTokenizerV0()
+        out_v0 = server.configure_and_compile_tokenizer(tok_v0, 512)
+        self.assertIs(out_v0, tok_v0)
+        self.assertEqual(tok_v0.trunc_max, 512)
+        self.assertTrue(tok_v0.padding_cleared)
+
+        # 2. tokenizers 1.0+ API (NO `enable_truncation` / `no_padding`; uses `.padding = None` + `.compile()`)
+        class FakeCompiledV1:
+            def __init__(self, padding: object) -> None:
+                self.padding = padding
+
+        class FakeTokenizerV1:
+            def __init__(self) -> None:
+                self.truncation: object = None
+                self.padding: object = "non-none"
+                self.compiled = False
+
+            def compile(self) -> FakeCompiledV1:
+                self.compiled = True
+                return FakeCompiledV1(self.padding)
+
+        tok_v1 = FakeTokenizerV1()
+        self.assertFalse(hasattr(tok_v1, "enable_truncation"))
+        out_v1 = server.configure_and_compile_tokenizer(tok_v1, 512)
+        self.assertIsInstance(out_v1, FakeCompiledV1)
+        self.assertTrue(tok_v1.compiled)
+        self.assertIsNone(tok_v1.padding)
+
 
 if __name__ == "__main__":
     unittest.main()

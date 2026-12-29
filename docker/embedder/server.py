@@ -221,6 +221,44 @@ class EmbeddingCache:
                 self._conn = None
 
 
+def configure_and_compile_tokenizer(raw_tokenizer: Any, max_tokens: int) -> Any:
+    """Configure right-truncation + no-padding across both `tokenizers` 0.x and 1.x.
+
+    - `tokenizers < 1.0`: mutates `Tokenizer` via `.enable_truncation(...)` and
+      `.no_padding()` and returns it directly.
+    - `tokenizers >= 1.0`: `enable_truncation()` / `no_padding()` were removed and
+      `Tokenizer` was split into editable config (`Tokenizer`) + runtime
+      (`CompiledTokenizer` via `.compile()`). Assigns `Truncation(max_length=...)`,
+      clears `.padding = None`, and compiles when `.compile()` is present.
+    """
+    if hasattr(raw_tokenizer, "enable_truncation"):
+        raw_tokenizer.enable_truncation(max_length=max_tokens)
+        if hasattr(raw_tokenizer, "no_padding"):
+            raw_tokenizer.no_padding()
+        return raw_tokenizer
+
+    try:
+        from tokenizers import Truncation  # type: ignore[attr-defined]
+
+        raw_tokenizer.truncation = Truncation(max_length=max_tokens)
+    except Exception:
+        if hasattr(raw_tokenizer, "truncation") and isinstance(
+            getattr(raw_tokenizer, "truncation", None), dict
+        ):
+            raw_tokenizer.truncation = {"max_length": max_tokens}
+
+    if hasattr(raw_tokenizer, "padding"):
+        try:
+            raw_tokenizer.padding = None
+        except Exception:
+            pass
+
+    compile_fn = getattr(raw_tokenizer, "compile", None)
+    if callable(compile_fn):
+        return compile_fn()
+    return raw_tokenizer
+
+
 class HarrierOnnxBackend:
     """CPU ONNX Runtime backend for Harrier-OSS-v1-0.6B quantized weights."""
 
@@ -268,13 +306,15 @@ class HarrierOnnxBackend:
         if not tokenizer_path.is_file():
             raise FileNotFoundError(f"tokenizer.json not found in {repo_id} or fallback repo")
 
-        self.tokenizer = Tokenizer.from_file(str(tokenizer_path))
-        self.tokenizer.enable_truncation(max_length=self.max_tokens)
-        self.tokenizer.no_padding()
-
-        pad_id = self.tokenizer.token_to_id("<|endoftext|>")
+        raw_tok = Tokenizer.from_file(str(tokenizer_path))
+        pad_id = raw_tok.token_to_id("<|endoftext|>")
         if pad_id is None:
-            pad_id = self.tokenizer.token_to_id("<pad>")
+            pad_id = raw_tok.token_to_id("<pad>")
+        self.tokenizer = configure_and_compile_tokenizer(raw_tok, self.max_tokens)
+        if pad_id is None and hasattr(self.tokenizer, "token_to_id"):
+            pad_id = self.tokenizer.token_to_id("<|endoftext|>")
+            if pad_id is None:
+                pad_id = self.tokenizer.token_to_id("<pad>")
         self.pad_token_id = int(pad_id) if pad_id is not None else 0
 
         sess_options = ort.SessionOptions()
@@ -293,14 +333,20 @@ class HarrierOnnxBackend:
         self._infer_lock = threading.Lock()
 
     def decode_tokens(self, token_ids: list[int]) -> str:
-        return self.tokenizer.decode(token_ids, skip_special_tokens=True)
+        try:
+            return self.tokenizer.decode(token_ids, skip_special_tokens=True)
+        except TypeError:
+            return self.tokenizer.decode(token_ids)
 
     def encode(self, texts: list[str]) -> tuple[list[list[float]], int]:
         if not texts:
             return [], 0
         np = self._np
         encodings = self.tokenizer.encode_batch(texts)
-        token_lists = [enc.ids[: self.max_tokens] if enc.ids else [self.pad_token_id] for enc in encodings]
+        token_lists = [
+            list(enc.ids[: self.max_tokens]) if enc.ids else [self.pad_token_id]
+            for enc in encodings
+        ]
         total_tokens = sum(len(ids) for ids in token_lists)
 
         # Pack by token budget (`max_forward_tokens`) to keep RSS bounded (< 1 GiB).
