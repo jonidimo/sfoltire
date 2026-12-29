@@ -113,6 +113,9 @@ pub struct SessionSummary {
     pub peak_prompt_tokens: i64,
     /// Number of significant context drops (>=10% and >=2048 tok) detected across turns.
     pub compaction_count: i64,
+    /// Resolved context window for the session's current upstream+model (S3).
+    /// NULL = not resolved yet. UI contract: `max_ctx_tokens` in /v1/sessions.
+    pub max_ctx_tokens: Option<i32>,
 }
 
 /// Recent sessions, newest activity first, with deduplicated per-`mem_id`
@@ -154,7 +157,8 @@ pub async fn list_sessions_filtered(
                    AVG(m.tok_s)::float8   AS avg_tok_s,
                    COALESCE(MAX(m.prompt_tokens), 0)::bigint AS peak_prompt_tokens,
                    s.last_prompt_tokens::bigint AS sess_last_pt,
-                   s.last_cached_tokens::bigint AS sess_last_ct
+                   s.last_cached_tokens::bigint AS sess_last_ct,
+                   s.max_ctx_tokens::integer AS max_ctx_tokens
             FROM sessions s
             LEFT JOIN messages m ON m.session_id = s.id
             WHERE ($1::text IS NULL OR s.project = $1)
@@ -270,9 +274,14 @@ pub async fn list_sessions_filtered(
                    0.0
                )::float8 AS block_saved_pct,
                CASE
-                   WHEN ts.total_prompt_tokens > 0 AND COALESCE(cf.cumulative_saved_chars, 0) > 0 THEN
-                       (100.0 * (cf.cumulative_saved_chars::float8 / 3.5)
-                        / NULLIF(ts.total_prompt_tokens::float8 + (cf.cumulative_saved_chars::float8 / 3.5), 0.0))::float8
+                   WHEN COALESCE(uf.saved_chars, 0) > 0
+                        AND COALESCE(NULLIF(td.last_pt, 0), NULLIF(ts.sess_last_pt, 0), NULLIF(ts.peak_prompt_tokens, 0), 0) > 0 THEN
+                       (100.0 * (uf.saved_chars::float8 / 3.5)
+                        / NULLIF(
+                            COALESCE(NULLIF(td.last_pt, 0), NULLIF(ts.sess_last_pt, 0), NULLIF(ts.peak_prompt_tokens, 0))::float8
+                            + (uf.saved_chars::float8 / 3.5),
+                            0.0
+                        ))::float8
                    ELSE
                        COALESCE(
                            100.0 * uf.saved_chars::float8 / NULLIF(uf.original_chars::float8, 0.0),
@@ -283,7 +292,11 @@ pub async fn list_sessions_filtered(
                COALESCE(td.last_ct, ts.sess_last_ct, 0)::bigint AS last_cached_tokens,
                GREATEST(ts.peak_prompt_tokens, COALESCE(td.last_pt, ts.sess_last_pt, 0))::bigint
                    AS peak_prompt_tokens,
-               COALESCE(td.compaction_count, 0)::bigint AS compaction_count
+               CASE
+                   WHEN COALESCE(uf.folded_count, 0) > 0 THEN COALESCE(td.compaction_count, 0)
+                   ELSE 0
+               END::bigint AS compaction_count,
+               ts.max_ctx_tokens
         FROM target_sessions ts
         LEFT JOIN unique_folds uf ON uf.session_id = ts.id
         LEFT JOIN cum_folds cf ON cf.session_id = ts.id

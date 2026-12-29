@@ -196,7 +196,7 @@ Set `"include_research_docs": true` on `POST /v1/index` or, with `"index_root": 
 | `POST` | `/v1/search`, `/v1/count`, `/v1/count/semantic`, `/v1/inspect` | 4-leg `DBSF` RAG, `count_exact`, `count_semantic`, AST inspect |
 | `GET` | `/v1/memory/{mem_id}` | Expand folded `mem:...` block |
 | `GET` / `POST` / `DELETE` | `/v1/truth`, `/v1/truth/adjudicate`, `/v1/truth/{id}/detail`, `/v1/truth/{id}`, `/v1/blackboard` | Truth Ledger `v2.1` queries, witness gating, blind adjudication, detail drawer, audited soft-revoke |
-| `GET` / `POST` / `PUT` | `/v1/settings`, `/v1/settings/test`, `/v1/activity`, `/v1/runtime`, `/v1/diagnostics`, `/v1/index`, `/v1/db/reset` | Live config, probes, activity, diagnostics, indexing, DB reset |
+| `GET` / `POST` / `PUT` | `/v1/settings`, `/v1/settings/test`, `/v1/upstreams`, `/v1/upstreams/{alias}`, `/v1/activity`, `/v1/runtime`, `/v1/diagnostics`, `/v1/index`, `/v1/db/reset` | Live config, probes, `.env` + hot-reload upstream management, activity, diagnostics, indexing, DB reset |
 
 ### MCP Server (`11` Tools — `stdio` & Streamable HTTP `/mcp`)
 
@@ -224,7 +224,54 @@ See [`.env.example`](.env.example). Common settings:
 - `SFOLTIRE_PRESERVE_PREFIX_BELOW_WATERMARK` (`true`), `SFOLTIRE_REFOLD_ACTIVATE_PCT` (`0.45`), `SFOLTIRE_REFOLD_KEEP` (`3`), `SFOLTIRE_REFOLD_STRIDE` (`3`)
 - `SFOLTIRE_LENGTH_RESCUE` (`true`), `SFOLTIRE_LENGTH_RESCUE_MAX_TOKENS` (`1600`), `SFOLTIRE_LOOP_BREAK` (`true` in Compose)
 - `SFOLTIRE_STREAM_IDLE_TIMEOUT_SECS` (`120`), `SFOLTIRE_LOOP_MAX_REASONING_CHARS` (`32000`), `SFOLTIRE_MAX_IMAGE_EDGE` (`1536`), `SFOLTIRE_MAX_VIDEO_TOKENS` (`3600`), `SFOLTIRE_KEEP_RECENT_VISUALS` (`6`)
-- `SFOLTIRE_WATCH`, `SFOLTIRE_INDEX_ALLOWLIST`, `SFOLTIRE_MCP_MAX_CONNS`, `SFOLTIRE_CLEAN_ALIAS`, `SFOLTIRE_HANZI_BAN`
+- `SFOLTIRE_WATCH`, `SFOLTIRE_INDEX_ALLOWLIST`, `SFOLTIRE_RETENTION_DAYS` (`0`), `SFOLTIRE_MCP_MAX_CONNS`, `SFOLTIRE_CLEAN_ALIAS`, `SFOLTIRE_HANZI_BAN`
+
+### Multi-Upstream Routing (`/u/<alias>/v1`)
+
+Route any OpenAI-compatible upstream — cloud or LAN — through sfoltire so its traffic is recorded,
+folded and observable exactly like the local default. Add aliases live from `Settings → Additional Upstreams (+ Add Upstream)` (`POST /v1/upstreams` writes `.env` atomically with `0600` permissions + `.env.bak` backup and hot-reloads in memory; raw API keys never touch PostgreSQL) or define them in `.env` (auto-discovered via `_URL`; `SFOLTIRE_UPSTREAMS` is optional JSON, not comma-separated; `default` is reserved for `SFOLTIRE_UPSTREAM`):
+
+```env
+SFOLTIRE_UPSTREAM_OPENROUTER_URL=https://openrouter.ai/api/v1
+SFOLTIRE_UPSTREAM_OPENROUTER_API_KEY=CHANGE_ME
+# Optional per-alias knobs: _MODEL, _MAX_CTX, _THINKING_MODE, _REASONING_EFFORT_MAP
+SFOLTIRE_UPSTREAM_OPENROUTER_MAX_CTX=163840
+```
+
+Then call `http://127.0.0.1:8083/u/openrouter/v1/chat/completions` (or point any
+OpenAI-compatible client at that base URL). sfoltire resolves the fold watermark against the
+requested model's real context window from the upstream's `/models` catalog (`min(catalog_ctx, _MAX_CTX)` ceiling when `_MAX_CTX > 0`, exact match first, conservative `min(catalog_min, _MAX_CTX)` fallback, never `p99`) and persists it per session, so the UI
+and telemetry show the true denominator instead of the global default.
+
+Notes:
+- **Google Gemini**: `SFOLTIRE_UPSTREAM_GOOGLE_URL=https://generativelanguage.googleapis.com/v1beta/openai`.
+  Only plain OpenAI-compatible API keys (or OpenRouter) work on that surface; keys starting with `AQ.` are
+  OAuth subscription keys for Google's own clients and are rejected there (400) — and routing
+  subscription OAuth through third-party clients is a ToS violation. Create a plain API key in
+  AI Studio ("Get API key") or route via OpenRouter.
+- **Claude Code** can route locally through sfoltire's Anthropic-compatible surface (`/v1/messages`)
+  with no paid Anthropic subscription. Register MCP with `claude mcp add --transport http --scope user sfoltire http://127.0.0.1:8083/mcp`, and in `~/.claude/settings.json`:
+
+```json
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:8083",
+    "ANTHROPIC_API_KEY": "",
+    "ANTHROPIC_AUTH_TOKEN": "sfoltire-local",
+    "ANTHROPIC_MODEL": "<your-served-model-id>",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "<your-served-model-id>",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "<your-served-model-id>",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "<your-served-model-id>",
+    "CLAUDE_CODE_SUBAGENT_MODEL": "<your-served-model-id>",
+    "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "131072",
+    "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT": "1"
+  }
+}
+```
+
+  `ANTHROPIC_BASE_URL` must NOT end in `/v1` (Claude Code appends `/v1/messages` itself) and
+  `ANTHROPIC_API_KEY` must be `""` alongside `ANTHROPIC_AUTH_TOKEN` so Claude Code never falls back to Anthropic cloud auth.
+  Pinning `CLAUDE_CODE_MAX_CONTEXT_TOKENS` and `CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT: "1"` prevents Claude Code from assuming a 1M window on non-Claude model IDs. Restart Claude Code after changing `env`.
 
 ### Tests & Hygiene
 

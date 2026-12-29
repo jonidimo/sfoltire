@@ -1199,6 +1199,8 @@ pub struct ReportOutput {
     pub downgraded_to_claimed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub downgrade_note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_step_hint: Option<String>,
 }
 
 impl From<SearchHit> for Hit {
@@ -1680,6 +1682,7 @@ impl SfoltireMcp {
                 fact: Fact::from(outcome.fact),
                 downgraded_to_claimed: outcome.downgraded_to_claimed,
                 downgrade_note: outcome.downgrade_note,
+                next_step_hint: outcome.next_step_hint,
             })
         })
         .await

@@ -130,6 +130,60 @@ pub async fn run_gc(pool: &PgPool, opts: &GcOptions) -> Result<GcReport, Gateway
     run_gc_with_cutoff(pool, opts, cutoff).await
 }
 
+/// Execute one automatic retention pass (`SFOLTIRE_RETENTION_DAYS`).
+/// When `retention_days == 0`, automatic retention is disabled and returns `Ok(None)`.
+pub async fn run_retention_gc_once(
+    pool: &PgPool,
+    retention_days: u64,
+) -> Result<Option<GcReport>, GatewayError> {
+    if retention_days == 0 {
+        return Ok(None);
+    }
+    let clamped_days = (retention_days.min(MAX_RETENTION_DAYS as u64)).max(1) as i64;
+    let opts = GcOptions {
+        older_than: Duration::days(clamped_days),
+        project: None,
+        dry_run: false,
+        no_vacuum: false,
+    };
+    run_gc(pool, &opts).await.map(Some)
+}
+
+/// Spawn the periodic retention worker (runs once at startup and every 24h)
+/// when `retention_days > 0`.
+pub fn spawn_periodic_retention_gc(
+    pool: PgPool,
+    retention_days: u64,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if retention_days == 0 {
+        return None;
+    }
+    Some(tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(86_400));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            match run_retention_gc_once(&pool, retention_days).await {
+                Ok(Some(report)) => {
+                    tracing::info!(
+                        retention_days,
+                        sessions = report.sessions_deleted,
+                        messages = report.messages_deleted,
+                        blocks = report.memory_blocks_deleted,
+                        total_rows = report.total_rows(),
+                        elapsed_ms = report.elapsed_ms,
+                        "periodic retention gc completed"
+                    );
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    tracing::warn!(retention_days, error = %err, "periodic retention gc failed");
+                }
+            }
+        }
+    }))
+}
+
 /// Run garbage collection with an explicit `cutoff` timestamp (useful for deterministic tests).
 pub async fn run_gc_with_cutoff(
     pool: &PgPool,

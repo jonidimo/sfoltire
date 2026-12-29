@@ -826,6 +826,36 @@ pub struct McpReportOutcome {
     pub downgraded_to_claimed: bool,
     pub downgrade_note: Option<String>,
     pub witness: Option<WitnessRecord>,
+    pub next_step_hint: Option<String>,
+}
+
+/// Non-blocking guidance when a `CLAIMED` fact carries free-form prose in
+/// `evidence_ref` instead of a deterministic witness prefix (`mem:`, `code:`,
+/// `file:`, `event:`, `count_exact:`).
+pub fn claimed_prose_next_step_hint(
+    truth_status: &str,
+    evidence_ref: &str,
+    fact_id: i64,
+) -> Option<String> {
+    if !truth_status.trim().eq_ignore_ascii_case("CLAIMED") {
+        return None;
+    }
+    let ev = evidence_ref.trim();
+    if ev.is_empty() {
+        return None;
+    }
+    let lower = ev.to_ascii_lowercase();
+    let is_structured_witness = ["mem:", "code:", "file:", "event:", "count_exact:"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix));
+    if is_structured_witness {
+        return None;
+    }
+    Some(format!(
+        "Free-form prose in evidence_ref does not verify fact #{fact_id}; it remains CLAIMED (Tier 0). \
+         Next step: call truth_adjudicate(op=\"dry_run\" | \"witness\" | \"challenge\") with fact_id={fact_id} \
+         and a deterministic witness (mem:<id>, code:<id>, file:<path>[#Lx-Ly], event:<id>, or count_exact:<mode>:<pattern>:<N>)."
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1768,6 +1798,7 @@ async fn persist_downgraded_claimed(
         downgraded_to_claimed: true,
         downgrade_note: Some(reason),
         witness: None,
+        next_step_hint: None,
     })
 }
 
@@ -1852,6 +1883,7 @@ pub async fn report_fact_mcp(
                     downgraded_to_claimed: false,
                     downgrade_note: None,
                     witness: None,
+                    next_step_hint: None,
                 });
             }
             ProbeResult::Verified(witness_probe) => {
@@ -1885,6 +1917,7 @@ pub async fn report_fact_mcp(
                     downgraded_to_claimed: false,
                     downgrade_note: None,
                     witness,
+                    next_step_hint: None,
                 });
             }
         }
@@ -1939,17 +1972,21 @@ pub async fn report_fact_mcp(
                     downgraded_to_claimed: false,
                     downgrade_note: None,
                     witness,
+                    next_step_hint: None,
                 });
             }
         }
     }
 
     let stored = report_fact(pool, fact).await?;
+    let next_step_hint =
+        claimed_prose_next_step_hint(&stored.truth_status, &stored.evidence_ref, stored.id);
     Ok(McpReportOutcome {
         fact: stored,
         downgraded_to_claimed: false,
         downgrade_note: None,
         witness: None,
+        next_step_hint,
     })
 }
 

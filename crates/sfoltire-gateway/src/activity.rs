@@ -22,6 +22,7 @@ pub struct ActiveRequestView {
     pub session_id: String,
     pub stream: bool,
     pub phase: String,
+    pub received_tokens: u64,
     pub started_at: DateTime<Utc>,
     pub elapsed_ms: u64,
 }
@@ -34,6 +35,7 @@ struct ActiveRequestEntry {
     session_id: String,
     stream: bool,
     phase: String,
+    received_tokens: u64,
     started_at: DateTime<Utc>,
     instant: Instant,
 }
@@ -89,6 +91,11 @@ impl RequestGuard {
 
     pub fn set_phase(&self, phase: impl Into<String>) {
         self.registry.set_request_phase(self.id, phase.into());
+    }
+
+    pub fn update_stream(&self, phase: &str, received_tokens: u64) {
+        self.registry
+            .update_request_stream(self.id, phase, received_tokens);
     }
 }
 
@@ -161,11 +168,8 @@ impl ActivityRegistry {
             model: model.into(),
             session_id: session_id.into(),
             stream,
-            phase: if stream {
-                "streaming".to_string()
-            } else {
-                "prefill".to_string()
-            },
+            phase: "prefill".to_string(),
+            received_tokens: 0,
             started_at: Utc::now(),
             instant: Instant::now(),
         };
@@ -182,6 +186,18 @@ impl ActivityRegistry {
         if let Ok(mut list) = self.inner.requests.lock() {
             if let Some(item) = list.iter_mut().find(|r| r.id == id) {
                 item.phase = phase;
+            }
+        }
+    }
+
+    pub fn update_request_stream(&self, id: u64, phase: &str, received_tokens: u64) {
+        if let Ok(mut list) = self.inner.requests.lock() {
+            if let Some(item) = list.iter_mut().find(|r| r.id == id) {
+                if !phase.is_empty() && item.phase != "loop_break" && item.phase != "length_rescue"
+                {
+                    item.phase = phase.to_string();
+                }
+                item.received_tokens = received_tokens;
             }
         }
     }
@@ -309,6 +325,7 @@ impl ActivityRegistry {
                         session_id: r.session_id.clone(),
                         stream: r.stream,
                         phase: r.phase.clone(),
+                        received_tokens: r.received_tokens,
                         started_at: r.started_at,
                         elapsed_ms: r.instant.elapsed().as_millis() as u64,
                     })

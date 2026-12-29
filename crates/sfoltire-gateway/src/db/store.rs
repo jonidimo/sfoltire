@@ -80,49 +80,6 @@ fn database_connect_help(url: &str, cause: &str) -> GatewayError {
     GatewayError::Config(msg)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn connect_help_mentions_options_and_masks_password() {
-        let err = database_connect_help(
-            "postgres://sfoltire:hunter2@127.0.0.1:59999/sfoltire",
-            "connection refused",
-        );
-        let msg = err.to_string();
-        assert!(msg.contains("cannot reach PostgreSQL"));
-        assert!(msg.contains("127.0.0.1:59999"));
-        assert!(!msg.contains("hunter2"), "password must be masked: {msg}");
-        assert!(msg.contains("LAN-IP"));
-        assert!(msg.contains("docker compose"));
-    }
-
-    #[tokio::test]
-    async fn probe_rejects_invalid_url() {
-        let err = probe_database_host("this-is-not-a-url").await.unwrap_err();
-        assert!(err.contains("not a valid URL"), "{err}");
-    }
-
-    #[test]
-    fn probe_target_strips_ipv6_brackets() {
-        let (host, port) = probe_target("postgres://u:p@[::1]:59999/sfoltire")
-            .unwrap()
-            .unwrap();
-        assert_eq!(host, "::1", "IPv6 host must be bracket-free for TcpStream");
-        assert_eq!(port, 59999);
-    }
-
-    #[tokio::test]
-    async fn probe_skips_socket_only_urls() {
-        assert!(
-            probe_database_host("postgres:///sfoltire?host=/var/run/postgresql")
-                .await
-                .is_ok()
-        );
-    }
-}
-
 pub async fn migrate(pool: &PgPool) -> Result<(), GatewayError> {
     let mut migrator = sqlx::migrate!("../../migrations");
     // A removed/renamed migration file must not brick an existing database.
@@ -161,7 +118,7 @@ pub async fn create_session(
         INSERT INTO sessions (project, model)
         VALUES ($1, $2)
         RETURNING id, project, model, created_at, updated_at, is_active, folded_mem_ids,
-                  last_prompt_chars, last_prompt_tokens, last_cached_tokens
+                  last_prompt_chars, last_prompt_tokens, last_cached_tokens, max_ctx_tokens
         "#,
     )
     .bind(project)
@@ -175,7 +132,7 @@ pub async fn get_session(pool: &PgPool, id: Uuid) -> Result<Option<Session>, Gat
     let session = sqlx::query_as::<_, Session>(
         r#"
         SELECT id, project, model, created_at, updated_at, is_active, folded_mem_ids,
-               last_prompt_chars, last_prompt_tokens, last_cached_tokens
+               last_prompt_chars, last_prompt_tokens, last_cached_tokens, max_ctx_tokens
         FROM sessions WHERE id = $1
         "#,
     )
@@ -194,7 +151,7 @@ pub async fn ensure_session(
     if let Some(session) = sqlx::query_as::<_, Session>(
         r#"
         SELECT id, project, model, created_at, updated_at, is_active, folded_mem_ids,
-               last_prompt_chars, last_prompt_tokens, last_cached_tokens
+               last_prompt_chars, last_prompt_tokens, last_cached_tokens, max_ctx_tokens
         FROM sessions
         WHERE project = $1 AND is_active
         ORDER BY created_at DESC
@@ -234,7 +191,7 @@ pub async fn ensure_session_with_hash(
     if let Some(session) = sqlx::query_as::<_, Session>(
         r#"
         SELECT id, project, model, created_at, updated_at, is_active, folded_mem_ids,
-               last_prompt_chars, last_prompt_tokens, last_cached_tokens
+               last_prompt_chars, last_prompt_tokens, last_cached_tokens, max_ctx_tokens
         FROM sessions
         WHERE project = $1 AND is_active AND system_prompt_hash IS NOT DISTINCT FROM $2
         ORDER BY updated_at DESC
@@ -274,7 +231,7 @@ pub async fn ensure_session_with_hash(
         INSERT INTO sessions (project, model, system_prompt_hash)
         VALUES ($1, $2, $3)
         RETURNING id, project, model, created_at, updated_at, is_active, folded_mem_ids,
-                  last_prompt_chars, last_prompt_tokens, last_cached_tokens
+                  last_prompt_chars, last_prompt_tokens, last_cached_tokens, max_ctx_tokens
         "#,
     )
     .bind(project)
@@ -301,7 +258,7 @@ pub async fn ensure_session_by_id(
         VALUES ($1, $2, $3)
         ON CONFLICT (id) DO UPDATE SET updated_at = sessions.updated_at
         RETURNING id, project, model, created_at, updated_at, is_active, folded_mem_ids,
-                  last_prompt_chars, last_prompt_tokens, last_cached_tokens
+                  last_prompt_chars, last_prompt_tokens, last_cached_tokens, max_ctx_tokens
         "#,
     )
     .bind(id)
@@ -374,6 +331,22 @@ pub async fn update_session_model(
     Ok(())
 }
 
+/// Persist the resolved context window (`sessions.max_ctx_tokens`, S3) for a
+/// session's current upstream+model. `None` clears the window back to
+/// "not yet resolved" — never a synthetic estimate.
+pub async fn update_session_max_ctx(
+    pool: &PgPool,
+    id: Uuid,
+    max_ctx_tokens: Option<i32>,
+) -> Result<(), GatewayError> {
+    sqlx::query("UPDATE sessions SET max_ctx_tokens = $2 WHERE id = $1")
+        .bind(id)
+        .bind(max_ctx_tokens)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub async fn update_session_project(
     pool: &PgPool,
     id: Uuid,
@@ -426,12 +399,12 @@ pub async fn update_session_token_telemetry(
 
 pub async fn insert_message(pool: &PgPool, msg: &NewMessage) -> Result<i64, GatewayError> {
     let clean_role = sfoltire_core::strip_nul(&msg.role);
-    let clean_content = sfoltire_core::strip_nul(&msg.raw_content);
-    let clean_reasoning = msg.reasoning.as_deref().map(sfoltire_core::strip_nul);
+    let clean_content = sfoltire_core::redact_secrets(&msg.raw_content);
+    let clean_reasoning = msg.reasoning.as_deref().map(sfoltire_core::redact_secrets);
     let clean_folded = msg
         .folded_blocks
         .as_ref()
-        .map(sfoltire_core::sanitize_json_nuls);
+        .map(sfoltire_core::redact_json_secrets);
     let id = sqlx::query_scalar::<_, i64>(
         r#"
         INSERT INTO messages
@@ -767,6 +740,14 @@ where
     let mut session_ids: Vec<Option<Uuid>> = Vec::with_capacity(blocks.len());
 
     for b in blocks {
+        let clean_raw = sfoltire_core::redact_secrets(&b.raw_content);
+        let clean_summary = sfoltire_core::redact_secrets(&b.folded_summary);
+        let effective_hash = if clean_raw == b.raw_content {
+            b.content_sha256.clone()
+        } else {
+            hex::decode(sfoltire_core::FoldedBlock::content_hash(&clean_raw))
+                .unwrap_or_else(|_| b.content_sha256.clone())
+        };
         mem_ids.push(sfoltire_core::strip_nul(&b.mem_id));
         projects.push(sfoltire_core::strip_nul(&b.project));
         kinds.push(sfoltire_core::strip_nul(&b.source_kind));
@@ -774,9 +755,9 @@ where
         symbols.push(sfoltire_core::strip_nul(&b.symbol));
         line_starts.push(b.line_start);
         line_ends.push(b.line_end);
-        raw.push(sfoltire_core::strip_nul(&b.raw_content));
-        summaries.push(sfoltire_core::strip_nul(&b.folded_summary));
-        hashes.push(b.content_sha256.clone());
+        raw.push(clean_raw);
+        summaries.push(clean_summary);
+        hashes.push(effective_hash);
         embeddings.push(b.embedding.clone());
         priorities.push(b.priority);
         session_ids.push(b.session_id);
@@ -2003,4 +1984,47 @@ pub async fn semantic_match_session_blocks(
     .fetch_all(pool)
     .await?;
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connect_help_mentions_options_and_masks_password() {
+        let err = database_connect_help(
+            "postgres://sfoltire:hunter2@127.0.0.1:59999/sfoltire",
+            "connection refused",
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("cannot reach PostgreSQL"));
+        assert!(msg.contains("127.0.0.1:59999"));
+        assert!(!msg.contains("hunter2"), "password must be masked: {msg}");
+        assert!(msg.contains("LAN-IP"));
+        assert!(msg.contains("docker compose"));
+    }
+
+    #[tokio::test]
+    async fn probe_rejects_invalid_url() {
+        let err = probe_database_host("this-is-not-a-url").await.unwrap_err();
+        assert!(err.contains("not a valid URL"), "{err}");
+    }
+
+    #[test]
+    fn probe_target_strips_ipv6_brackets() {
+        let (host, port) = probe_target("postgres://u:p@[::1]:59999/sfoltire")
+            .unwrap()
+            .unwrap();
+        assert_eq!(host, "::1", "IPv6 host must be bracket-free for TcpStream");
+        assert_eq!(port, 59999);
+    }
+
+    #[tokio::test]
+    async fn probe_skips_socket_only_urls() {
+        assert!(
+            probe_database_host("postgres:///sfoltire?host=/var/run/postgresql")
+                .await
+                .is_ok()
+        );
+    }
 }

@@ -14,7 +14,7 @@ use pgvector::HalfVector;
 use sfoltire_core::FoldedBlock;
 use sfoltire_gateway::config::Config;
 use sfoltire_gateway::db::models::*;
-use sfoltire_gateway::db::{search, store, truth};
+use sfoltire_gateway::db::{introspect, search, store, truth};
 use sfoltire_gateway::service::SearchRequest;
 use sfoltire_gateway::Gateway;
 use sha2::{Digest, Sha256};
@@ -900,6 +900,90 @@ async fn research_scan_does_not_link_code_as_document_sections(pool: PgPool) {
         ["sample.py"]
     );
     assert!(root.join("query.sql").is_file());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn code_files_with_nul_bytes_are_rejected_and_cleaned_on_rescan(pool: PgPool) {
+    let gw = gateway(pool.clone());
+    let root = std::env::temp_dir().join(format!("sfoltire-nul-code-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let py_file = root.join("mod_ok.py");
+    let bad_rs = root.join("binary.rs");
+    std::fs::write(&py_file, "def healthy():\n    return 42\n").unwrap();
+    std::fs::write(&bad_rs, b"pub fn broken() {\0}\n").unwrap();
+
+    let mut req = sfoltire_gateway::indexer::IndexRequest::new(&root, "nul-proj");
+    req.embed = false;
+    req.force = true;
+    let first = sfoltire_gateway::indexer::index_project(&gw, &req)
+        .await
+        .unwrap();
+    assert_eq!(first.files, 1);
+    assert!(first.skipped >= 1);
+    assert_eq!(
+        store::project_paths(&pool, "nul-proj").await.unwrap(),
+        ["mod_ok.py"]
+    );
+
+    // Overwrite the previously valid Python file with NUL bytes: rescan must
+    // skip it without sending 0x00 to PostgreSQL AND purge its stale DB rows.
+    std::fs::write(&py_file, b"def healthy():\n    return '\0'\n").unwrap();
+    let second = sfoltire_gateway::indexer::index_project(&gw, &req)
+        .await
+        .unwrap();
+    assert_eq!(second.files, 0);
+    assert_eq!(second.deleted, 1);
+    assert!(store::project_paths(&pool, "nul-proj")
+        .await
+        .unwrap()
+        .is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn watch_run_initial_code_only_scan_clears_prior_research_entries(pool: PgPool) {
+    let gw = gateway(pool.clone());
+    let root = std::env::temp_dir().join(format!("sfoltire-watch-res-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("main.py"), "def run():\n    return 1\n").unwrap();
+    std::fs::write(root.join("analysis.do"), "summarize y x\n").unwrap();
+
+    let mut initial = sfoltire_gateway::indexer::IndexRequest::new(&root, "watch-proj");
+    initial.embed = false;
+    initial.include_research_docs = true;
+    sfoltire_gateway::indexer::index_project(&gw, &initial)
+        .await
+        .unwrap();
+    assert_eq!(
+        store::project_paths(&pool, "watch-proj").await.unwrap(),
+        ["analysis.do", "main.py"]
+    );
+
+    // `watch::run` performs an initial code-only full scan (`include_research_docs = false`)
+    // before entering `follow`, which removes prior research entries as documented.
+    let mut opts = sfoltire_gateway::watch::WatchOptions::new(&root, "watch-proj");
+    opts.embed = false;
+    let watch_gw = gw.clone();
+    let watch_handle = tokio::spawn(async move {
+        let _ = sfoltire_gateway::watch::run(watch_gw, opts).await;
+    });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let paths = store::project_paths(&pool, "watch-proj").await.unwrap();
+        if paths == ["main.py"] {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for watch::run initial scan to clear research files; got {paths:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    watch_handle.abort();
+    let _ = watch_handle.await;
+    assert!(root.join("analysis.do").is_file());
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -10161,6 +10245,7 @@ async fn multi_upstream_composable_routing_shares_project_blackboard(pool: PgPoo
             thinking_toggle_mode: None,
             reasoning_effort_map: None,
             default_model: Some("deepseek-chat".to_string()),
+            suppress_default_env: false,
         },
     );
 
@@ -10324,9 +10409,27 @@ async fn multi_upstream_composable_routing_shares_project_blackboard(pool: PgPoo
         );
     }
 
-    // Verify exact mock routing counts and shared proj_a blackboard.
-    assert_eq!(default_mock.received_requests().await.unwrap().len(), 1);
-    assert_eq!(cloud_mock.received_requests().await.unwrap().len(), 5);
+    // Verify exact mock routing counts (excluding per-upstream `/v1/models` catalog probes) and shared proj_a blackboard.
+    let default_reqs = default_mock.received_requests().await.unwrap();
+    assert_eq!(
+        default_reqs
+            .iter()
+            .filter(|r| r.url.path() == "/v1/chat/completions")
+            .count(),
+        1
+    );
+    let cloud_reqs = cloud_mock.received_requests().await.unwrap();
+    assert_eq!(
+        cloud_reqs
+            .iter()
+            .filter(|r| r.url.path() == "/v1/chat/completions")
+            .count(),
+        4
+    );
+    assert!(
+        cloud_reqs.iter().any(|r| r.url.path() == "/v1/models"),
+        "expected /u/cloud/v1/models passthrough + catalog probe"
+    );
 
     let proj_a_sessions: i64 =
         sqlx::query_scalar("SELECT COUNT(*)::bigint FROM sessions WHERE project = 'proj_a'")
@@ -10379,6 +10482,7 @@ async fn multi_upstream_secure_credential_passthrough_and_zero_secret_leak(pool:
             thinking_toggle_mode: None,
             reasoning_effort_map: None,
             default_model: None,
+            suppress_default_env: false,
         },
     );
     upstreams.insert(
@@ -10392,6 +10496,7 @@ async fn multi_upstream_secure_credential_passthrough_and_zero_secret_leak(pool:
             thinking_toggle_mode: None,
             reasoning_effort_map: None,
             default_model: None,
+            suppress_default_env: false,
         },
     );
 
@@ -10478,18 +10583,33 @@ async fn multi_upstream_secure_credential_passthrough_and_zero_secret_leak(pool:
         .unwrap();
     assert_eq!(resp.status(), 200);
 
-    // Verify exact Authorization headers received by both mock upstreams.
-    let cloud_reqs = cloud_with_key_mock.received_requests().await.unwrap();
+    // Verify exact Authorization headers received by both mock upstreams (on both `/v1/models` probes and `/v1/chat/completions`).
+    let cloud_all = cloud_with_key_mock.received_requests().await.unwrap();
+    for r in &cloud_all {
+        assert_eq!(
+            r.headers.get("authorization").and_then(|v| v.to_str().ok()),
+            Some(format!("Bearer {profile_secret}").as_str())
+        );
+    }
+    let cloud_reqs: Vec<_> = cloud_all
+        .iter()
+        .filter(|r| r.url.path() == "/v1/chat/completions")
+        .collect();
     assert_eq!(cloud_reqs.len(), 1);
-    assert_eq!(
-        cloud_reqs[0]
-            .headers
-            .get("authorization")
-            .and_then(|v| v.to_str().ok()),
-        Some(format!("Bearer {profile_secret}").as_str())
-    );
 
-    let byok_reqs = cloud_passthrough_mock.received_requests().await.unwrap();
+    let byok_all = cloud_passthrough_mock.received_requests().await.unwrap();
+    for r in &byok_all {
+        let auth = r.headers.get("authorization").and_then(|v| v.to_str().ok());
+        assert_ne!(
+            auth,
+            Some(format!("Bearer {gw_secret}").as_str()),
+            "SFOLTIRE_API_TOKEN must NEVER leak to upstream on any route"
+        );
+    }
+    let byok_reqs: Vec<_> = byok_all
+        .iter()
+        .filter(|r| r.url.path() == "/v1/chat/completions")
+        .collect();
     assert_eq!(byok_reqs.len(), 3);
     assert!(
         byok_reqs[0].headers.get("authorization").is_none(),
@@ -10670,6 +10790,7 @@ async fn multi_upstream_isolates_session_telemetry_max_ctx_and_loop_break(pool: 
             thinking_toggle_mode: Some(sfoltire_gateway::config::ThinkingToggleMode::Ollama),
             reasoning_effort_map: None,
             default_model: Some("gemma4".to_string()),
+            suppress_default_env: false,
         },
     );
 
@@ -10749,10 +10870,9 @@ async fn multi_upstream_isolates_session_telemetry_max_ctx_and_loop_break(pool: 
     assert_eq!(r2.status(), 200);
     let _ = r2.text().await.unwrap();
 
-    // Verify loop_break continuation hit ollama_mock (2 calls total) with its auth & Ollama thinking toggle!
+    // Verify loop_break continuation hit ollama_mock (2 chat calls total) with its auth & Ollama thinking toggle!
     assert_eq!(loop_calls.load(Ordering::SeqCst), 2);
     let ollama_reqs = ollama_mock.received_requests().await.unwrap();
-    assert_eq!(ollama_reqs.len(), 2);
     for req in &ollama_reqs {
         assert_eq!(
             req.headers
@@ -10761,8 +10881,13 @@ async fn multi_upstream_isolates_session_telemetry_max_ctx_and_loop_break(pool: 
             Some("Bearer ollama-tok-secret")
         );
     }
+    let ollama_chat_reqs: Vec<_> = ollama_reqs
+        .iter()
+        .filter(|r| r.url.path() == "/v1/chat/completions")
+        .collect();
+    assert_eq!(ollama_chat_reqs.len(), 2);
     let continuation_body: serde_json::Value =
-        serde_json::from_slice(&ollama_reqs[1].body).unwrap();
+        serde_json::from_slice(&ollama_chat_reqs[1].body).unwrap();
     assert_eq!(continuation_body["think"], false);
 
     // Verify session isolation: default session kept 90000 prompt / 80000 cached,
@@ -12347,18 +12472,24 @@ async fn anthropic_messages_end_to_end_refold_blackboard_streaming_count_tokens_
     assert_eq!(body["content"][1]["type"], "text");
     assert_eq!(body["content"][1]["text"], "Verified rustls-only policy.");
 
-    // Verify SFOLTIRE_API_TOKEN NEVER reached upstream via x-api-key or Authorization
+    // Verify SFOLTIRE_API_TOKEN NEVER reached upstream via x-api-key or Authorization (including `/v1/models` catalog probes)
     let received = upstream_mock.received_requests().await.unwrap();
-    assert_eq!(received.len(), 1);
-    let req0 = &received[0];
-    assert!(
-        !req0.headers.contains_key("x-api-key"),
-        "x-api-key must never be forwarded upstream"
-    );
-    assert!(
-        !req0.headers.contains_key("authorization"),
-        "SFOLTIRE_API_TOKEN must never leak via Authorization"
-    );
+    for req in &received {
+        assert!(
+            !req.headers.contains_key("x-api-key"),
+            "x-api-key must never be forwarded upstream"
+        );
+        assert!(
+            !req.headers.contains_key("authorization"),
+            "SFOLTIRE_API_TOKEN must never leak via Authorization"
+        );
+    }
+    let chat_received: Vec<_> = received
+        .iter()
+        .filter(|r| r.url.path() == "/v1/chat/completions")
+        .collect();
+    assert_eq!(chat_received.len(), 1);
+    let req0 = chat_received[0];
     let req0_body_str = String::from_utf8_lossy(&req0.body);
     assert!(
         req0_body_str.contains("rustls-only-zero-openssl"),
@@ -12521,6 +12652,7 @@ async fn openai_responses_end_to_end_scoped_streaming_tools_previous_id_and_inco
             thinking_toggle_mode: None,
             reasoning_effort_map: None,
             default_model: Some("cloud-coder".to_string()),
+            suppress_default_env: false,
         },
     );
 
@@ -12592,7 +12724,11 @@ async fn openai_responses_end_to_end_scoped_streaming_tools_previous_id_and_inco
     );
 
     // Verify cloud turn 2 received chained history: system -> user -> assistant(tool_calls) -> tool
-    let cloud_reqs = cloud_mock.received_requests().await.unwrap();
+    let cloud_all = cloud_mock.received_requests().await.unwrap();
+    let cloud_reqs: Vec<_> = cloud_all
+        .iter()
+        .filter(|r| r.url.path() == "/v1/chat/completions")
+        .collect();
     assert_eq!(cloud_reqs.len(), 2);
     let req2_json: serde_json::Value = serde_json::from_slice(&cloud_reqs[1].body).unwrap();
     let roles: Vec<&str> = req2_json["messages"]
@@ -12891,6 +13027,7 @@ async fn reasoning_effort_normalization_per_upstream_on_chat_and_responses(pool:
             thinking_toggle_mode: None,
             reasoning_effort_map: Some(sfoltire_gateway::config::ReasoningEffortMap::MediumToLow),
             default_model: Some("qwen4".to_string()),
+            suppress_default_env: false,
         },
     );
     upstreams.insert(
@@ -12904,6 +13041,7 @@ async fn reasoning_effort_normalization_per_upstream_on_chat_and_responses(pool:
             thinking_toggle_mode: None,
             reasoning_effort_map: Some(sfoltire_gateway::config::ReasoningEffortMap::MediumToHigh),
             default_model: Some("qwen4".to_string()),
+            suppress_default_env: false,
         },
     );
 
@@ -12971,7 +13109,11 @@ async fn reasoning_effort_normalization_per_upstream_on_chat_and_responses(pool:
         (&low_mock, "low"),
         (&high_mock, "high"),
     ] {
-        let reqs = server.received_requests().await.unwrap();
+        let all_reqs = server.received_requests().await.unwrap();
+        let reqs: Vec<_> = all_reqs
+            .iter()
+            .filter(|r| r.url.path() == "/v1/chat/completions")
+            .collect();
         assert_eq!(reqs.len(), 2, "expected chat + responses for {expected}");
         for req in reqs {
             let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
@@ -13263,7 +13405,7 @@ async fn health_redacts_watch_roots_when_unauthenticated_with_api_token(pool: Pg
     let base = spawn_router(gw).await;
     let client = reqwest::Client::new();
 
-    // 1. Unauthenticated /health succeeds (200) but redacts watch_roots while preserving count.
+    // 1. Unauthenticated /health succeeds (200) and omits watch_roots while preserving count.
     let unauth_resp = client
         .get(format!("{base}/health"))
         .send()
@@ -13271,12 +13413,9 @@ async fn health_redacts_watch_roots_when_unauthenticated_with_api_token(pool: Pg
         .expect("unauth health");
     assert_eq!(unauth_resp.status(), reqwest::StatusCode::OK);
     let unauth_json: serde_json::Value = unauth_resp.json().await.unwrap();
-    assert_eq!(
-        unauth_json["active_flags"]["watch_roots"]
-            .as_array()
-            .map(Vec::len),
-        Some(0),
-        "unauthenticated /health must redact watch_roots: {unauth_json}"
+    assert!(
+        unauth_json["active_flags"].get("watch_roots").is_none(),
+        "unauthenticated /health must omit watch_roots: {unauth_json}"
     );
     assert_eq!(
         unauth_json["active_flags"]["watch_roots_count"].as_u64(),
@@ -13284,7 +13423,7 @@ async fn health_redacts_watch_roots_when_unauthenticated_with_api_token(pool: Pg
         "watch_roots_count must still reflect registered roots: {unauth_json}"
     );
 
-    // 2. Wrong token also receives redacted watch_roots.
+    // 2. Wrong token also omits watch_roots.
     let wrong_resp = client
         .get(format!("{base}/health"))
         .header("authorization", "Bearer wrong-token")
@@ -13293,12 +13432,7 @@ async fn health_redacts_watch_roots_when_unauthenticated_with_api_token(pool: Pg
         .expect("wrong token health");
     assert_eq!(wrong_resp.status(), reqwest::StatusCode::OK);
     let wrong_json: serde_json::Value = wrong_resp.json().await.unwrap();
-    assert_eq!(
-        wrong_json["active_flags"]["watch_roots"]
-            .as_array()
-            .map(Vec::len),
-        Some(0)
-    );
+    assert!(wrong_json["active_flags"].get("watch_roots").is_none());
     assert_eq!(
         wrong_json["active_flags"]["watch_roots_count"].as_u64(),
         Some(1)
@@ -14754,4 +14888,874 @@ async fn replace_block_chunks_skips_deleted_blocks_without_aborting_batch(pool: 
             .await
             .unwrap();
     assert!(other_emb.is_none());
+}
+
+// ── per-model context resolution (S1/S2) ──────────────────────────────────────
+
+fn model_catalog() -> std::collections::HashMap<String, usize> {
+    let mut catalog = std::collections::HashMap::new();
+    catalog.insert("qwen/qwen3.6-35b-a3b".to_string(), 163_840);
+    catalog.insert("qwen/big-model".to_string(), 1_000_000);
+    catalog.insert("qwen/tiny-model".to_string(), 8_192);
+    catalog
+}
+
+#[test]
+fn resolve_model_ctx_exact_match_wins() {
+    let catalog = model_catalog();
+    // Exact match: the requested model's own window, not the catalog min.
+    assert_eq!(
+        sfoltire_gateway::service::resolve_model_ctx(&catalog, Some("qwen/big-model"), None),
+        Some(1_000_000)
+    );
+}
+
+#[test]
+fn resolve_model_ctx_unknown_model_falls_back_to_conservative_min() {
+    let catalog = model_catalog();
+    // S2: unknown model -> min of the positive windows, never first-entry/p99.
+    assert_eq!(
+        sfoltire_gateway::service::resolve_model_ctx(&catalog, Some("qwen/unknown"), None),
+        Some(8_192)
+    );
+    // No requested model at all -> the same conservative min.
+    assert_eq!(
+        sfoltire_gateway::service::resolve_model_ctx(&catalog, None, None),
+        Some(8_192)
+    );
+}
+
+#[test]
+fn resolve_model_ctx_ceiling_clamps_without_inflating_smaller_models() {
+    let mut catalog = model_catalog();
+    catalog.insert("qwen/32k-model".to_string(), 32_768);
+    catalog.insert("google/1m-model".to_string(), 1_048_576);
+
+    // (a) catalog=32768, ceiling=163840 -> 32768 (never inflate smaller models!)
+    assert_eq!(
+        sfoltire_gateway::service::resolve_model_ctx(
+            &catalog,
+            Some("qwen/32k-model"),
+            Some(163_840)
+        ),
+        Some(32_768)
+    );
+    // (b) catalog=1048576, ceiling=163840 -> 163840 (true ceiling clamp)
+    assert_eq!(
+        sfoltire_gateway::service::resolve_model_ctx(
+            &catalog,
+            Some("google/1m-model"),
+            Some(163_840)
+        ),
+        Some(163_840)
+    );
+    // (c) missing model -> min(catalog_min, ceiling), NEVER p99 or ceiling alone
+    assert_eq!(
+        sfoltire_gateway::service::resolve_model_ctx(&catalog, Some("qwen/unknown"), Some(163_840)),
+        Some(8_192)
+    );
+    assert_eq!(
+        sfoltire_gateway::service::resolve_model_ctx(&catalog, None, Some(163_840)),
+        Some(8_192)
+    );
+    // When ceiling is tighter than catalog_min, min(catalog_min, ceiling) clamps to ceiling.
+    assert_eq!(
+        sfoltire_gateway::service::resolve_model_ctx(&catalog, Some("qwen/unknown"), Some(4_096)),
+        Some(4_096)
+    );
+    // `Some(0)` is the established "auto-detect" sentinel, never a ceiling.
+    assert_eq!(
+        sfoltire_gateway::service::resolve_model_ctx(&catalog, Some("google/1m-model"), Some(0)),
+        Some(1_048_576)
+    );
+}
+
+#[test]
+fn parse_upstream_model_catalog_supports_tabby_vllm_llamacpp_and_skips_unloaded() {
+    let payload = serde_json::json!({
+        "object": "list",
+        "data": [
+            { "id": "Qwen3.5-27B-EXL3", "max_model_len": 131072 },
+            { "id": "Unloaded-Draft-EXL3", "max_model_len": null },
+            { "id": "Zeroed-EXL3", "max_model_len": 0 },
+            { "id": "llama-cpp-meta", "meta": { "n_ctx": 65536, "n_ctx_train": 1048576 } },
+            { "id": "llama-cpp-flat", "n_ctx": 32768 },
+            { "id": "openrouter/model", "context_length": 163840, "max_model_len": 999999 },
+            { "id": "text-embedding-3-small", "context_length": 8191 }
+        ]
+    });
+    let catalog = sfoltire_gateway::service::parse_upstream_model_catalog(&payload)
+        .expect("non-empty catalog");
+    assert_eq!(catalog.get("Qwen3.5-27B-EXL3"), Some(&131_072));
+    assert!(!catalog.contains_key("Unloaded-Draft-EXL3"));
+    assert!(!catalog.contains_key("Zeroed-EXL3"));
+    assert_eq!(catalog.get("llama-cpp-meta"), Some(&65_536));
+    assert_eq!(catalog.get("llama-cpp-flat"), Some(&32_768));
+    // `context_length` has highest priority when multiple fields exist.
+    assert_eq!(catalog.get("openrouter/model"), Some(&163_840));
+    // Embedding models stay excluded so they never drag down `catalog_min`.
+    assert!(!catalog.contains_key("text-embedding-3-small"));
+}
+
+#[test]
+fn resolve_model_ctx_empty_catalog_is_none() {
+    let catalog = std::collections::HashMap::new();
+    assert_eq!(
+        sfoltire_gateway::service::resolve_model_ctx(&catalog, Some("qwen/x"), None),
+        None
+    );
+    assert_eq!(
+        sfoltire_gateway::service::resolve_model_ctx(&catalog, None, None),
+        None
+    );
+    // A ceiling still applies when the catalog carries nothing.
+    assert_eq!(
+        sfoltire_gateway::service::resolve_model_ctx(&catalog, None, Some(4096)),
+        Some(4096)
+    );
+}
+
+#[test]
+fn resolve_model_ctx_filters_non_positive_windows() {
+    let mut catalog = std::collections::HashMap::new();
+    catalog.insert("a".to_string(), 0);
+    catalog.insert("b".to_string(), 65_536);
+    // Non-positive entries never anchor the min fallback...
+    assert_eq!(
+        sfoltire_gateway::service::resolve_model_ctx(&catalog, Some("c"), None),
+        Some(65_536)
+    );
+    // ...and an exact match on a non-positive entry falls through to the min.
+    assert_eq!(
+        sfoltire_gateway::service::resolve_model_ctx(&catalog, Some("a"), None),
+        Some(65_536)
+    );
+    // An all-non-positive catalog stays unknown, never 0.
+    let mut zeroed = std::collections::HashMap::new();
+    zeroed.insert("a".to_string(), 0);
+    assert_eq!(
+        sfoltire_gateway::service::resolve_model_ctx(&zeroed, None, None),
+        None
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn session_max_ctx_tokens_round_trips_through_list_sessions(pool: PgPool) {
+    let session = store::create_session(&pool, "ctx-proj", "qwen4")
+        .await
+        .unwrap();
+
+    // Unset -> the UI contract field is present and null.
+    let sessions = introspect::list_sessions_filtered(&pool, None, 10, None)
+        .await
+        .unwrap();
+    let row = sessions
+        .iter()
+        .find(|s| s.id == session.id)
+        .expect("session listed");
+    assert_eq!(row.max_ctx_tokens, None);
+
+    // The resolved window round-trips through the `/v1/sessions` contract.
+    store::update_session_max_ctx(&pool, session.id, Some(163_840))
+        .await
+        .unwrap();
+    let sessions = introspect::list_sessions_filtered(&pool, None, 10, None)
+        .await
+        .unwrap();
+    let row = sessions
+        .iter()
+        .find(|s| s.id == session.id)
+        .expect("session listed");
+    assert_eq!(row.max_ctx_tokens, Some(163_840));
+
+    // Unknown window -> back to null, never a synthetic estimate.
+    store::update_session_max_ctx(&pool, session.id, None)
+        .await
+        .unwrap();
+    let sessions = introspect::list_sessions_filtered(&pool, None, 10, None)
+        .await
+        .unwrap();
+    let row = sessions
+        .iter()
+        .find(|s| s.id == session.id)
+        .expect("session listed");
+    assert_eq!(row.max_ctx_tokens, None);
+}
+
+#[tokio::test]
+async fn model_max_ctx_for_resolves_per_model_from_upstream_catalog() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [
+                { "id": "qwen/qwen3.6-35b-a3b", "context_length": 163840 },
+                { "id": "qwen/big-model", "context_length": 1000000 },
+                { "id": "qwen/tiny-model", "context_length": 8192 }
+            ]
+        })))
+        .mount(&server)
+        .await;
+    let upstream = sfoltire_gateway::config::ResolvedUpstream {
+        alias: "catalog-test".to_string(),
+        base_url: format!("{}/v1", server.uri()),
+        max_ctx: None,
+        thinking_mode: sfoltire_gateway::config::ThinkingToggleMode::Auto,
+        reasoning_effort_map: Default::default(),
+        default_model: None,
+        auth_header: None,
+    };
+    // Lazy pool: this test never touches the database, only the upstream catalog.
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://nobody@127.0.0.1:1/nope")
+        .expect("lazy pool builds without connecting");
+    let gw = gateway(pool);
+
+    // S1: exact match on the requested model wins.
+    assert_eq!(
+        gw.model_max_ctx_for(&upstream, Some("qwen/big-model"))
+            .await,
+        Some(1_000_000)
+    );
+    // S2: an unknown model falls back to the conservative catalog min.
+    assert_eq!(
+        gw.model_max_ctx_for(&upstream, Some("qwen/unknown")).await,
+        Some(8_192)
+    );
+    // S1: the configured `_MAX_CTX` ceiling clamps larger models without inflating smaller ones.
+    let capped = sfoltire_gateway::config::ResolvedUpstream {
+        max_ctx: Some(163_840),
+        ..upstream.clone()
+    };
+    assert_eq!(
+        gw.model_max_ctx_for(&capped, Some("qwen/big-model")).await,
+        Some(163_840)
+    );
+    assert_eq!(
+        gw.model_max_ctx_for(&capped, Some("qwen/tiny-model")).await,
+        Some(8_192)
+    );
+    assert_eq!(
+        gw.model_max_ctx_for(&capped, Some("qwen/unknown")).await,
+        Some(8_192)
+    );
+}
+
+#[tokio::test]
+async fn model_max_ctx_for_coalesces_concurrent_misses_under_broken_upstream() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = hits.clone();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(move |_req: &Request| {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(503).set_delay(std::time::Duration::from_millis(120))
+        })
+        .mount(&server)
+        .await;
+    let upstream = sfoltire_gateway::config::ResolvedUpstream {
+        alias: "broken-test".to_string(),
+        base_url: format!("{}/v1", server.uri()),
+        max_ctx: Some(163_840),
+        thinking_mode: sfoltire_gateway::config::ThinkingToggleMode::Auto,
+        reasoning_effort_map: Default::default(),
+        default_model: None,
+        auth_header: None,
+    };
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://nobody@127.0.0.1:1/nope")
+        .expect("lazy pool");
+    let gw = gateway(pool);
+
+    let (r1, r2, r3, r4) = tokio::join!(
+        gw.model_max_ctx_for(&upstream, Some("m1")),
+        gw.model_max_ctx_for(&upstream, Some("m2")),
+        gw.model_max_ctx_for(&upstream, Some("m3")),
+        gw.model_max_ctx_for(&upstream, Some("m4")),
+    );
+    // Empty/broken catalog falls back to `alias_ceiling`, and all 4 concurrent
+    // callers coalesced onto a single `/v1/models` probe (`JD-A-001`).
+    assert_eq!(r1, Some(163_840));
+    assert_eq!(r2, Some(163_840));
+    assert_eq!(r3, Some(163_840));
+    assert_eq!(r4, Some(163_840));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Local runtime fallback (`CONFIRMED CRITICAL #1`): when `/v1/models` carries no
+    // context fields and `_MAX_CTX` is unset (`None`), `model_max_ctx_for` falls back
+    // to `upstream_max_ctx_for` (e.g. llama.cpp `/props` or Ollama `/api/ps`).
+    let llama_props = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{ "id": "local-qwen-gguf" }]
+        })))
+        .mount(&llama_props)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/props"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "default_generation_settings": { "n_ctx": 65536 }
+        })))
+        .mount(&llama_props)
+        .await;
+    let local_upstream = sfoltire_gateway::config::ResolvedUpstream {
+        alias: "local-llama".to_string(),
+        base_url: format!("{}/v1", llama_props.uri()),
+        max_ctx: None,
+        thinking_mode: sfoltire_gateway::config::ThinkingToggleMode::LlamaCpp,
+        reasoning_effort_map: Default::default(),
+        default_model: None,
+        auth_header: None,
+    };
+    assert_eq!(
+        gw.model_max_ctx_for(&local_upstream, Some("local-qwen-gguf"))
+            .await,
+        Some(65_536)
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn upstreams_api_atomic_dotenv_hot_reload_zero_leak_and_auth_floor(pool: PgPool) {
+    let cloud_mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{ "id": "cloud/test-32k", "context_length": 32768 }]
+        })))
+        .mount(&cloud_mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "chatcmpl-hot",
+            "object": "chat.completion",
+            "model": "cloud/test-32k",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "hot-reloaded-ok" },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 25, "completion_tokens": 4, "total_tokens": 29 }
+        })))
+        .mount(&cloud_mock)
+        .await;
+
+    let dir = std::env::temp_dir().join(format!("sfoltire-up-env-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let env_path = dir.join(".env");
+    std::fs::write(&env_path, "# keep comment\nSFOLTIRE_PROJECT=up-test\n").unwrap();
+
+    let cfg = Config {
+        project: "up-test".to_string(),
+        embed_enabled: false,
+        upstream_max_ctx: Some(0),
+        env_file_path: Some(env_path.clone()),
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+    let base = spawn_router(gw.clone()).await;
+    let client = reqwest::Client::new();
+
+    // 1. Reject `default`, bad charset, and `\r\n` `.env` injection attempts.
+    for bad_body in [
+        serde_json::json!({ "alias": "default", "url": "https://example.com/v1" }),
+        serde_json::json!({ "alias": "Bad.Alias", "url": "https://example.com/v1" }),
+        serde_json::json!({ "alias": "openrouter", "url": "https://example.com/v1\nSFOLTIRE_API_TOKEN=evil" }),
+        serde_json::json!({ "alias": "openrouter", "url": "https://example.com/v1", "api_key": "sec\r\nEVIL=1" }),
+    ] {
+        let r = client
+            .post(format!("{base}/v1/upstreams"))
+            .json(&bad_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400, "expected 400 for {bad_body}");
+    }
+
+    // 2. Add upstream on loopback -> atomic `.env` + `.env.bak` + `0600` + instant hot-reload!
+    let secret = "test-cloud-secret-987654321";
+    let add_res: serde_json::Value = client
+        .post(format!("{base}/v1/upstreams"))
+        .json(&serde_json::json!({
+            "alias": "openrouter",
+            "url": format!("{}/v1", cloud_mock.uri()),
+            "api_key": secret,
+            "max_ctx": 163840,
+            "model": "cloud/test-32k",
+            "thinking_mode": "openai_effort"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(add_res["env_persisted"], true);
+    assert_eq!(add_res["hot_reloaded"], true);
+    assert_eq!(add_res["upstream"]["has_api_key"], true);
+    assert!(
+        !add_res.to_string().contains(secret),
+        "POST /v1/upstreams response must never echo raw API key"
+    );
+
+    // Verify `.env` and `.env.bak` contents + `0600` mode on Unix.
+    let bak_path = dir.join(".env.bak");
+    assert_eq!(
+        std::fs::read_to_string(&bak_path).unwrap(),
+        "# keep comment\nSFOLTIRE_PROJECT=up-test\n"
+    );
+    let env_txt = std::fs::read_to_string(&env_path).unwrap();
+    assert!(env_txt.contains("# keep comment"));
+    assert!(env_txt.contains(&format!("SFOLTIRE_UPSTREAM_OPENROUTER_API_KEY={secret}")));
+    assert!(env_txt.contains("SFOLTIRE_UPSTREAM_OPENROUTER_MAX_CTX=163840"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&env_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // 3. `GET /v1/upstreams` lists alias with `has_api_key: true` and ZERO raw secret leakage.
+    let get_txt = client
+        .get(format!("{base}/v1/upstreams"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!get_txt.contains(secret));
+    let get_json: serde_json::Value = serde_json::from_str(&get_txt).unwrap();
+    assert_eq!(get_json["upstreams"][0]["alias"], "openrouter");
+    assert_eq!(get_json["upstreams"][0]["has_api_key"], true);
+
+    // Verify PostgreSQL `gateway_settings` contains ZERO occurrences of the raw secret.
+    let db_settings_dump = format!("{:?}", store::load_gateway_settings(&pool).await.unwrap());
+    assert!(!db_settings_dump.contains(secret));
+
+    // 4. Hot-reloaded `/u/openrouter/v1/chat/completions` works immediately with Bearer auth
+    //    AND resolves per-model `min(32768, 163840) = 32768`!
+    let chat_resp: serde_json::Value = client
+        .post(format!("{base}/u/openrouter/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "cloud/test-32k",
+            "stream": false,
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        chat_resp["choices"][0]["message"]["content"],
+        "hot-reloaded-ok"
+    );
+    let mock_reqs = cloud_mock.received_requests().await.unwrap();
+    for r in &mock_reqs {
+        assert_eq!(
+            r.headers.get("authorization").and_then(|v| v.to_str().ok()),
+            Some(format!("Bearer {secret}").as_str())
+        );
+    }
+    let sessions = introspect::list_sessions_filtered(&pool, Some("up-test"), 10, None)
+        .await
+        .unwrap();
+    assert_eq!(sessions[0].max_ctx_tokens, Some(32_768));
+
+    // 5. `DELETE /v1/upstreams/openrouter` removes `.env` lines and hot-reloads (`404` on route).
+    client
+        .delete(format!("{base}/v1/upstreams/openrouter"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let after_del_env = std::fs::read_to_string(&env_path).unwrap();
+    assert!(!after_del_env.contains("SFOLTIRE_UPSTREAM_OPENROUTER_"));
+    let gone = client
+        .get(format!("{base}/u/openrouter/v1/models"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gone.status(), 404);
+
+    // 6. Non-loopback bind (`0.0.0.0:8083`) WITHOUT `SFOLTIRE_API_TOKEN` rejects mutations (`401`).
+    let cfg_lan_no_tok = Config {
+        bind: "0.0.0.0:8083".parse().unwrap(),
+        api_token: None,
+        embed_enabled: false,
+        env_file_path: None,
+        ..Config::default()
+    };
+    let lan_base = spawn_router(Gateway::for_tests(cfg_lan_no_tok, pool.clone())).await;
+    let unauth = client
+        .post(format!("{lan_base}/v1/upstreams"))
+        .json(&serde_json::json!({
+            "alias": "lancloud",
+            "url": "https://openrouter.ai/api/v1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    // 7. Unwritable `.env` fallback (`env_file_path: None`, e.g. Docker without writable `.env`)
+    //    hot-reloads in memory and returns `env_persisted: false` + copyable `env_snippet`.
+    let cfg_ro = Config {
+        bind: "0.0.0.0:8083".parse().unwrap(),
+        api_token: Some("lan-admin-token".to_string()),
+        embed_enabled: false,
+        env_file_path: None,
+        ..Config::default()
+    };
+    let ro_base = spawn_router(Gateway::for_tests(cfg_ro, pool)).await;
+    let ro_res: serde_json::Value = client
+        .post(format!("{ro_base}/v1/upstreams"))
+        .header("Authorization", "Bearer lan-admin-token")
+        .json(&serde_json::json!({
+            "alias": "dockercloud",
+            "url": "https://openrouter.ai/api/v1",
+            "api_key": secret
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ro_res["env_persisted"], false);
+    assert_eq!(ro_res["hot_reloaded"], true);
+    assert!(ro_res["env_snippet"]
+        .as_str()
+        .unwrap()
+        .contains("SFOLTIRE_UPSTREAM_DOCKERCLOUD_API_KEY=CHANGE_ME"));
+    assert!(!ro_res.to_string().contains(secret));
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn pre_storage_redaction_preserves_live_passthrough_and_retention_gc_cleans_expired(
+    pool: PgPool,
+) {
+    let mock = MockServer::start().await;
+    let live_key = format!(
+        "{}LivePassThroughKey1234567890",
+        concat!("s", "k", "-proj-")
+    );
+    let reply_ghp = format!(
+        "{}ReplySecretToken1234567890ab",
+        concat!("g", "h", "p", "_")
+    );
+    let sse_payload = format!(
+        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"echo {reply_ghp} <private>top-secret</private>\"}}}}]}}\n\n\
+         data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":20,\"completion_tokens\":8}}}}\n\n\
+         data: [DONE]\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse_payload),
+        )
+        .mount(&mock)
+        .await;
+
+    let cfg = Config {
+        project: "redact-test".to_string(),
+        embed_enabled: false,
+        upstream_max_ctx: Some(0),
+        upstream_url: format!("{}/v1", mock.uri()),
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+    let base = spawn_router(gw.clone()).await;
+    let client = reqwest::Client::new();
+
+    let user_prompt = format!("deploy with {live_key} and <private>internal-pin-7788</private>");
+    let live_sse = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "qwen4",
+            "stream": true,
+            "messages": [{ "role": "user", "content": user_prompt }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    // 1. Live pass-through to both upstream LLM and streaming client is NOT broken!
+    let upstream_reqs = mock.received_requests().await.unwrap();
+    let forwarded_body = String::from_utf8_lossy(&upstream_reqs[0].body);
+    assert!(
+        forwarded_body.contains(&live_key) && forwarded_body.contains("internal-pin-7788"),
+        "upstream LLM must receive unmodified live prompt"
+    );
+    assert!(
+        live_sse.contains(&reply_ghp) && live_sse.contains("top-secret"),
+        "streaming client must receive unmodified live SSE stream"
+    );
+
+    // Give background persistence task a moment to commit the streamed assistant turn.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let msgs = loop {
+        let sessions = introspect::list_sessions_filtered(&pool, Some("redact-test"), 10, None)
+            .await
+            .unwrap();
+        if let Some(s) = sessions.first() {
+            let m = store::messages_for_session(&pool, s.id, 20).await.unwrap();
+            if m.len() >= 2 {
+                break m;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for persisted messages"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    };
+
+    // 2. Persisted `messages` rows in PostgreSQL have ALL secrets & <private> spans redacted!
+    for m in &msgs {
+        assert!(!m.raw_content.contains(&live_key));
+        assert!(!m.raw_content.contains("internal-pin-7788"));
+        assert!(!m.raw_content.contains(&reply_ghp));
+        assert!(!m.raw_content.contains("top-secret"));
+        assert!(m.raw_content.contains("[REDACTED]"));
+    }
+
+    // 3. Persisted `memory_blocks` also redact secrets & <private> before PostgreSQL storage.
+    let block = NewMemoryBlock {
+        mem_id: "mem:redact-test:blk1".to_string(),
+        project: "redact-test".to_string(),
+        source_kind: "tool".to_string(),
+        path: String::new(),
+        symbol: String::new(),
+        line_start: 1,
+        line_end: 2,
+        raw_content: "Authorization: Bearer tok-999\n<private> hidden </private>".to_string(),
+        folded_summary: format!("key={live_key}"),
+        content_sha256: vec![1, 2, 3],
+        embedding: None,
+        priority: 0.5,
+        session_id: Some(msgs[0].session_id),
+    };
+    store::upsert_memory_blocks(&pool, &[block]).await.unwrap();
+    let stored_blk = store::get_memory_block(&pool, "mem:redact-test:blk1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!stored_blk.raw_content.contains("tok-999"));
+    assert!(!stored_blk.raw_content.contains("hidden"));
+    assert!(!stored_blk.folded_summary.contains(&live_key));
+    assert!(stored_blk
+        .raw_content
+        .contains("Authorization: Bearer [REDACTED]"));
+
+    // 4. `run_retention_gc_once`: `0` is a no-op; `> 0` reclaims expired sessions safely.
+    assert!(sfoltire_gateway::db::gc::run_retention_gc_once(&pool, 0)
+        .await
+        .unwrap()
+        .is_none());
+    sqlx::query("UPDATE sessions SET updated_at = now() - interval '45 days' WHERE id = $1")
+        .bind(msgs[0].session_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE messages SET created_at = now() - interval '45 days' WHERE session_id = $1",
+    )
+    .bind(msgs[0].session_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE memory_blocks SET created_at = now() - interval '45 days' WHERE mem_id = 'mem:redact-test:blk1'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let gc_rep = sfoltire_gateway::db::gc::run_retention_gc_once(&pool, 30)
+        .await
+        .unwrap()
+        .expect("retention gc report");
+    assert_eq!(gc_rep.sessions_deleted, 1);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn report_fact_claimed_with_prose_returns_non_blocking_next_step_hint(pool: PgPool) {
+    let gw = gateway(pool.clone());
+    let base = spawn_router(gw.clone()).await;
+    let client = reqwest::Client::new();
+
+    // 1. MCP `report_fact_mcp` with `CLAIMED` + prose `evidence_ref` accepts as CLAIMED and emits `next_step_hint`.
+    let out = gw
+        .report_fact_mcp(NewFact {
+            project: "hint-test".to_string(),
+            subject: "cache".to_string(),
+            predicate: "ttl_secs".to_string(),
+            value_json: serde_json::json!(300),
+            truth_status: "CLAIMED".to_string(),
+            evidence_ref: "saw it around line 220 of service.rs".to_string(),
+            author_agent: "audit-agent".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(out.fact.truth_status, "CLAIMED");
+    assert!(!out.downgraded_to_claimed);
+    let hint = out.next_step_hint.expect("expected prose CLAIMED nudge");
+    assert!(hint.contains("Free-form prose"));
+    assert!(hint.contains("truth_adjudicate"));
+
+    // 2. Structured witness prefixes (`file:`, `mem:`, `code:`, `event:`, `count_exact:`) or empty ref do NOT emit prose nudge.
+    for structured_ref in [
+        "",
+        "file:src/service.rs#L1-L5",
+        "mem:abc",
+        "code:def",
+        "event:42",
+        "count_exact:literal:foo:1",
+    ] {
+        assert!(
+            sfoltire_gateway::db::truth::claimed_prose_next_step_hint("CLAIMED", structured_ref, 1)
+                .is_none(),
+            "unexpected hint for structured ref {structured_ref:?}"
+        );
+    }
+
+    // 3. HTTP `POST /v1/truth` also returns `next_step_hint` non-blockingly (201 Created).
+    let http_res: serde_json::Value = client
+        .post(format!("{base}/v1/truth"))
+        .json(&serde_json::json!({
+            "project": "hint-test",
+            "subject": "router",
+            "predicate": "uses_axum",
+            "value": true,
+            "truth_status": "CLAIMED",
+            "evidence_ref": "inspected proxy server manually"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(http_res["truth_status"], "CLAIMED");
+    assert!(http_res["next_step_hint"]
+        .as_str()
+        .unwrap()
+        .contains("truth_adjudicate"));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn sessions_limit_200_live_saved_pct_and_sse_activity_phase_telemetry(pool: PgPool) {
+    let gw = gateway(pool.clone());
+    let base = spawn_router(gw.clone()).await;
+    let client = reqwest::Client::new();
+
+    // 1. Create a multi-turn monotonic session: fold recorded once on turn 1 (`14_000` saved chars = ~4_000 tok),
+    //    followed by 60 turns at `4_000` live prompt tokens each. `saved_pct` must reflect the live-window
+    //    equivalent `4000 / (4000 + 4000) = ~50%`, NOT be diluted to `<2%` by `60 * 4000` cumulative sum!
+    let sess = store::create_session(&pool, "sess-ui-test", "qwen4")
+        .await
+        .unwrap();
+    store::insert_message(
+        &pool,
+        &NewMessage {
+            session_id: sess.id,
+            role: "user".to_string(),
+            raw_content: "turn 1".to_string(),
+            folded_blocks: Some(serde_json::json!([{
+                "mem_id": "mem:sess-ui-test:1",
+                "kind": "tool",
+                "original_chars": 15_000,
+                "saved_chars": 14_000
+            }])),
+            pruned: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    for t in 1..=60 {
+        store::insert_message(
+            &pool,
+            &NewMessage {
+                session_id: sess.id,
+                role: "assistant".to_string(),
+                raw_content: format!("reply {t}"),
+                prompt_tokens: Some(4_000),
+                cached_tokens: Some(3_200),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let list_res: serde_json::Value = client
+        .get(format!("{base}/v1/sessions?project=sess-ui-test&limit=200"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_res["limit"], 200);
+    assert_eq!(list_res["truncated"], false);
+    let saved_pct = list_res["sessions"][0]["saved_pct"].as_f64().unwrap();
+    assert!(
+        (saved_pct - 50.0).abs() < 1.0,
+        "expected ~50% live-window saved_pct, got {saved_pct}"
+    );
+
+    // 2. Verify `SseTelemetry` + `ActivityRegistry` live phase (`thinking` -> `content` -> `tool_call`) and `received_tokens`.
+    let mut sse_tel = sfoltire_gateway::proxy::sse::SseTelemetry::new();
+    assert_eq!(sse_tel.live_phase(), "prefill");
+    sse_tel.feed(b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"analyzing problem deeply\"}}]}\n\n");
+    assert_eq!(sse_tel.live_phase(), "thinking");
+    assert!(sse_tel.live_received_tokens() >= 5);
+    sse_tel.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"Here is the fix\"}}]}\n\n");
+    assert_eq!(sse_tel.live_phase(), "content");
+    sse_tel.feed(b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}\n\n");
+    assert_eq!(sse_tel.live_phase(), "tool_call");
+
+    let req_guard = gw
+        .activity
+        .begin_request("sess-ui-test", "qwen4", sess.id.to_string(), true);
+    req_guard.update_stream(sse_tel.live_phase(), sse_tel.live_received_tokens());
+    let act_res: serde_json::Value = client
+        .get(format!("{base}/v1/activity"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let active_req = &act_res["gateway"]["active_requests"][0];
+    assert_eq!(active_req["phase"], "tool_call");
+    assert!(active_req["received_tokens"].as_u64().unwrap() >= 8);
+    drop(req_guard);
 }

@@ -239,22 +239,15 @@ pub async fn index_project(
             }
         }
 
-        let Ok(bytes) = std::fs::read(path) else {
+        let Some(source) = read_bounded_utf8_no_nul(path, req.max_file_bytes) else {
+            // PostgreSQL text cannot contain NUL, and files that grew past
+            // `max_file_bytes` after `metadata()` or turned binary must drop
+            // any stale rows across both code and document files.
+            seen_paths.remove(&rel);
             report.skipped += 1;
             continue;
         };
-        // PostgreSQL text cannot contain NUL. Drop stale document text when
-        // a file becomes binary, without changing how the code index handles it.
-        let Some(source) = String::from_utf8(bytes)
-            .ok()
-            .filter(|s| code_lang.is_some() || !s.contains('\0'))
-        else {
-            if code_lang.is_none() {
-                seen_paths.remove(&rel);
-            }
-            report.skipped += 1;
-            continue;
-        };
+        let actual_size_bytes = source.len() as i64;
         let hash = FoldedBlock::content_hash(&source);
         let hash_bytes = hex::decode(&hash).unwrap_or_default();
 
@@ -267,7 +260,7 @@ pub async fn index_project(
                         path: rel.clone(),
                         content_sha256: hash_bytes.clone(),
                         mtime_ns,
-                        size_bytes: meta.len() as i64,
+                        size_bytes: actual_size_bytes,
                         line_count: state.line_count,
                         syntax_errors: state.syntax_errors.clone(),
                     };
@@ -286,7 +279,7 @@ pub async fn index_project(
                 language,
                 &req.project,
                 mtime_ns,
-                meta.len() as i64,
+                actual_size_bytes,
                 req,
             )
         } else {
@@ -295,7 +288,7 @@ pub async fn index_project(
                 &source,
                 &req.project,
                 mtime_ns,
-                meta.len() as i64,
+                actual_size_bytes,
                 req,
             )
         };
@@ -431,14 +424,11 @@ pub async fn index_file(
         report.skipped = 1;
         return Ok(report);
     }
-    let Ok(bytes) = std::fs::read(path) else {
+    let Some(source) = read_bounded_utf8_no_nul(path, req.max_file_bytes) else {
         report.skipped = 1;
         return Ok(report);
     };
-    let Ok(source) = String::from_utf8(bytes) else {
-        report.skipped = 1;
-        return Ok(report);
-    };
+    let actual_size_bytes = source.len() as i64;
     let hash_bytes = hex::decode(FoldedBlock::content_hash(&source)).unwrap_or_default();
     let mtime_ns = mtime_ns(&meta);
 
@@ -458,7 +448,7 @@ pub async fn index_file(
         language,
         &req.project,
         mtime_ns,
-        meta.len() as i64,
+        actual_size_bytes,
         req,
     );
     report.files = 1;
@@ -1476,9 +1466,51 @@ fn mtime_ns(meta: &std::fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
+/// Bounded UTF-8 reader that caps allocations at `max_file_bytes + 1` (closing
+/// the `metadata().len()` -> `read()` TOCTOU window) and rejects any NUL
+/// (`0x00`) bytes across ALL file types so PostgreSQL `TEXT` never fails.
+fn read_bounded_utf8_no_nul(path: &Path, max_file_bytes: u64) -> Option<String> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path).ok()?;
+    let cap = max_file_bytes.saturating_add(1);
+    let initial_cap = file
+        .metadata()
+        .ok()
+        .map(|m| m.len().min(cap) as usize)
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    if file.take(cap).read_to_end(&mut bytes).is_err() {
+        return None;
+    }
+    if bytes.len() as u64 > max_file_bytes || bytes.contains(&0) {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_reader_rejects_nul_bytes_and_oversized_growth() {
+        let dir = std::env::temp_dir().join(format!("sfoltire-bounded-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let nul_py = dir.join("bad.py");
+        std::fs::write(&nul_py, b"def f():\n    return '\0'\n").unwrap();
+        assert!(read_bounded_utf8_no_nul(&nul_py, 1024).is_none());
+
+        let exact = dir.join("exact.rs");
+        std::fs::write(&exact, b"fn ok() {}\n").unwrap();
+        assert_eq!(
+            read_bounded_utf8_no_nul(&exact, 11).as_deref(),
+            Some("fn ok() {}\n")
+        );
+        // Simulate TOCTOU growth past `max_file_bytes` after an initial smaller stat.
+        assert!(read_bounded_utf8_no_nul(&exact, 10).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn research_extensions_require_explicit_opt_in() {

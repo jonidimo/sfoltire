@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::config::{
-    normalize_v1_base_url, same_origin, validate_settings_api_key_env, validate_upstream_alias,
-    Config, ReasoningEffortMap, ThinkingToggleMode, UpstreamProfile,
+    normalize_v1_base_url, same_origin, upstream_alias_env_key, validate_settings_api_key_env,
+    validate_upstream_alias, Config, ReasoningEffortMap, ThinkingToggleMode, UpstreamProfile,
 };
 use crate::db::store;
 use crate::error::GatewayError;
@@ -100,6 +100,10 @@ pub struct UpstreamProfilePatch {
     pub default_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
+    /// Non-secret persistence flag: when `true`, the profile's implicit
+    /// `SFOLTIRE_UPSTREAM_<ALIAS>_API_KEY` env var remains suppressed across restarts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suppress_default_env: bool,
 }
 
 impl SettingsPatch {
@@ -139,7 +143,7 @@ impl SettingsPatch {
         }
         if let Some(lang) = &self.ui_lang {
             let l = lang.trim().to_ascii_lowercase();
-            if matches!(l.as_str(), "es" | "en" | "zh" | "auto") {
+            if matches!(l.as_str(), "es" | "en" | "pt" | "zh" | "auto") {
                 cfg.ui_lang = l;
             }
         }
@@ -232,25 +236,88 @@ impl SettingsPatch {
                     continue;
                 }
                 let next_base_url = normalize_v1_base_url(trimmed_url);
-                let next_api_key_env = item
+                let raw_api_key_env = item
                     .api_key_env
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .filter(|s| validate_settings_api_key_env(s).is_ok())
                     .map(str::to_string);
-                // Preserve an in-memory API key only when neither the target
-                // origin nor `api_key_env` changed (prevents redirecting a
-                // provider's key to a different host or shadowing a new env var).
-                let existing_key = cfg.upstreams.get(&alias).and_then(|prev| {
-                    if same_origin(&prev.base_url, &next_base_url)
-                        && prev.api_key_env == next_api_key_env
-                    {
-                        prev.api_key.clone()
-                    } else {
-                        None
-                    }
+                let env_key = upstream_alias_env_key(&alias);
+                let default_alias_env = format!("SFOLTIRE_UPSTREAM_{env_key}_API_KEY");
+                let prev = cfg.upstreams.get(&alias).or_else(|| {
+                    cfg.upstreams
+                        .values()
+                        .find(|p| upstream_alias_env_key(&p.alias) == env_key)
                 });
+                let boot_origin_mismatch = cfg
+                    .boot_upstream_origins
+                    .get(&env_key)
+                    .is_some_and(|boot_url| !same_origin(boot_url, &next_base_url));
+                let already_suppressed = item.suppress_default_env
+                    || cfg.suppressed_upstream_env_keys.contains(&env_key)
+                    || prev.is_some_and(|p| {
+                        p.suppress_default_env || p.api_key.as_deref() == Some("")
+                    });
+                // Credential isolation across `POST /v1/settings`, omit-and-readd,
+                // punctuation-colliding aliases, 2-step `api_key_env` pivots, and
+                // startup `apply_overrides`:
+                // - Cross-origin URL change (against `prev` or `boot_upstream_origins`):
+                //   permanently suppress `SFOLTIRE_UPSTREAM_<KEY>_API_KEY` for this
+                //   profile/env_key and only accept a newly chosen distinct `api_key_env`.
+                // - Same origin or brand-new profile: preserve `suppress_default_env`
+                //   and prevent `api_key_env = SFOLTIRE_UPSTREAM_<KEY>_API_KEY` from
+                //   resurrecting a suppressed boot-time secret.
+                let (next_api_key_env, existing_key, suppress_default_env) = match prev {
+                    Some(prev) if !same_origin(&prev.base_url, &next_base_url) => {
+                        cfg.suppressed_upstream_env_keys.insert(env_key.clone());
+                        let explicit_distinct_env =
+                            raw_api_key_env.as_deref().is_some_and(|env_name| {
+                                Some(env_name) != prev.api_key_env.as_deref()
+                                    && env_name != default_alias_env
+                            });
+                        if explicit_distinct_env {
+                            (raw_api_key_env, None, true)
+                        } else {
+                            (None, Some(String::new()), true)
+                        }
+                    }
+                    Some(prev) => {
+                        let suppressed = already_suppressed || boot_origin_mismatch;
+                        if suppressed {
+                            cfg.suppressed_upstream_env_keys.insert(env_key.clone());
+                        }
+                        let sanitized_env = if suppressed
+                            && raw_api_key_env.as_deref() == Some(default_alias_env.as_str())
+                        {
+                            None
+                        } else {
+                            raw_api_key_env
+                        };
+                        let key = if prev.api_key_env == sanitized_env {
+                            prev.api_key.clone()
+                        } else if suppressed && sanitized_env.is_none() {
+                            Some(String::new())
+                        } else {
+                            None
+                        };
+                        (sanitized_env, key, suppressed)
+                    }
+                    None => {
+                        let suppressed = already_suppressed || boot_origin_mismatch;
+                        if suppressed {
+                            cfg.suppressed_upstream_env_keys.insert(env_key.clone());
+                        }
+                        let sanitized_env = if suppressed
+                            && raw_api_key_env.as_deref() == Some(default_alias_env.as_str())
+                        {
+                            None
+                        } else {
+                            raw_api_key_env
+                        };
+                        (sanitized_env, None, suppressed)
+                    }
+                };
                 let thinking_toggle_mode = item
                     .thinking_toggle_mode
                     .as_deref()
@@ -275,6 +342,7 @@ impl SettingsPatch {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(str::to_string),
+                        suppress_default_env,
                     },
                 );
             }
@@ -294,6 +362,7 @@ impl SettingsPatch {
             return Ok(());
         };
         let mut seen = std::collections::HashSet::with_capacity(list.len());
+        let mut seen_env_keys = std::collections::HashSet::with_capacity(list.len());
         for item in list {
             let alias = validate_upstream_alias(&item.alias).map_err(|e| {
                 GatewayError::bad_request(format!("upstream alias {:?}: {e}", item.alias))
@@ -306,6 +375,12 @@ impl SettingsPatch {
             if !seen.insert(alias.clone()) {
                 return Err(GatewayError::bad_request(format!(
                     "duplicate upstream alias '{alias}'"
+                )));
+            }
+            let env_key = upstream_alias_env_key(&alias);
+            if !seen_env_keys.insert(env_key.clone()) {
+                return Err(GatewayError::bad_request(format!(
+                    "upstream alias '{alias}' collides on SFOLTIRE_UPSTREAM_{env_key}_*"
                 )));
             }
             if item.base_url.trim().is_empty() {
@@ -449,6 +524,10 @@ pub async fn persist_and_apply(gw: &Gateway, patch: SettingsPatch) -> Result<Con
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
 
+    let mut next_cfg = (*gw.config()).clone();
+    patch.apply_to(&mut next_cfg);
+    validate_hysteresis(&next_cfg)?;
+
     if let Ok(Value::Object(patch_obj)) = serde_json::to_value(&patch) {
         for (k, v) in patch_obj {
             if !v.is_null() {
@@ -456,10 +535,27 @@ pub async fn persist_and_apply(gw: &Gateway, patch: SettingsPatch) -> Result<Con
             }
         }
     }
-
-    let mut next_cfg = (*gw.config()).clone();
-    patch.apply_to(&mut next_cfg);
-    validate_hysteresis(&next_cfg)?;
+    // Persist the post-sanitization non-secret upstream projections so stripped
+    // `api_key_env` values and `suppress_default_env` tombstones survive restarts.
+    if patch.upstreams.is_some() {
+        let sanitized_upstreams: Vec<UpstreamProfilePatch> = next_cfg
+            .upstreams
+            .values()
+            .map(|p| UpstreamProfilePatch {
+                alias: p.alias.clone(),
+                base_url: p.base_url.clone(),
+                max_ctx: p.max_ctx,
+                thinking_toggle_mode: p.thinking_toggle_mode.map(|m| m.as_str().to_string()),
+                reasoning_effort_map: p.reasoning_effort_map.map(|m| m.as_str().to_string()),
+                default_model: p.default_model.clone(),
+                api_key_env: p.api_key_env.clone(),
+                suppress_default_env: p.suppress_default_env,
+            })
+            .collect();
+        if let Ok(val) = serde_json::to_value(&sanitized_upstreams) {
+            merged.insert("upstreams".to_string(), val);
+        }
+    }
 
     store::save_gateway_setting(&gw.pool, "runtime", &Value::Object(merged)).await?;
     gw.apply_config(next_cfg.clone())?;
@@ -536,6 +632,7 @@ mod tests {
                 reasoning_effort_map: Some("bogus".to_string()),
                 default_model: None,
                 api_key_env: None,
+                suppress_default_env: false,
             }]),
             ..Default::default()
         };
@@ -551,6 +648,7 @@ mod tests {
                 reasoning_effort_map: Some("medium_to_high".to_string()),
                 default_model: None,
                 api_key_env: None,
+                suppress_default_env: false,
             }]),
             ..Default::default()
         };
@@ -562,5 +660,135 @@ mod tests {
             cfg.upstreams["local"].reasoning_effort_map,
             Some(ReasoningEffortMap::MediumToHigh)
         );
+    }
+
+    #[test]
+    fn settings_patch_isolates_boot_env_secrets_across_origin_changes_and_preserves_new_alias_env()
+    {
+        let boot_var = "SFOLTIRE_UPSTREAM_CLOUD_ISO_TEST_API_KEY";
+        let unset_other_var = "SFOLTIRE_UPSTREAM_UNSET_OTHER_ISO_TEST_API_KEY";
+        let set_other_var = "SFOLTIRE_UPSTREAM_ALT_ISO_TEST_API_KEY";
+        std::env::set_var(boot_var, "boot-cloud-secret");
+        std::env::remove_var(unset_other_var);
+        std::env::set_var(set_other_var, "alt-provider-secret");
+
+        let mk_patch = |alias: &str, url: &str, env: Option<&str>| SettingsPatch {
+            upstreams: Some(vec![UpstreamProfilePatch {
+                alias: alias.to_string(),
+                base_url: url.to_string(),
+                max_ctx: None,
+                thinking_toggle_mode: None,
+                reasoning_effort_map: None,
+                default_model: None,
+                api_key_env: env.map(str::to_string),
+                suppress_default_env: false,
+            }]),
+            ..Default::default()
+        };
+
+        // 1) Brand-new / gateway_settings-restored upstream without pre-existing cfg entry
+        // must still resolve `SFOLTIRE_UPSTREAM_<ALIAS>_API_KEY` from process env.
+        let mut fresh_cfg = Config::default();
+        mk_patch("cloud_iso_test", "https://provider-a.example/v1", None).apply_to(&mut fresh_cfg);
+        assert_eq!(
+            fresh_cfg.upstreams["cloud_iso_test"]
+                .resolve_api_key()
+                .as_deref(),
+            Some("boot-cloud-secret")
+        );
+
+        // 2) Cross-origin update round-tripping `api_key_env` (or pointing at own boot env var)
+        // must drop the key, tombstone boot-env fallback, and strip `api_key_env`.
+        let mut cfg = fresh_cfg.clone();
+        cfg.upstreams.get_mut("cloud_iso_test").unwrap().api_key_env = Some(boot_var.to_string());
+        mk_patch(
+            "cloud_iso_test",
+            "https://provider-b.example/v1",
+            Some(boot_var),
+        )
+        .apply_to(&mut cfg);
+        assert_eq!(cfg.upstreams["cloud_iso_test"].resolve_api_key(), None);
+        assert_eq!(cfg.upstreams["cloud_iso_test"].api_key_env, None);
+        assert!(cfg.upstreams["cloud_iso_test"].suppress_default_env);
+
+        // 3) Cross-origin update with an unset distinct `api_key_env` must NOT fall through
+        // to `SFOLTIRE_UPSTREAM_CLOUD_ISO_TEST_API_KEY`.
+        let mut cfg2 = fresh_cfg.clone();
+        mk_patch(
+            "cloud_iso_test",
+            "https://provider-b.example/v1",
+            Some(unset_other_var),
+        )
+        .apply_to(&mut cfg2);
+        assert_eq!(cfg2.upstreams["cloud_iso_test"].resolve_api_key(), None);
+        assert!(cfg2.upstreams["cloud_iso_test"].suppress_default_env);
+
+        // Two-step pivot: clearing `api_key_env` back to `None` (or `boot_var`) on provider-b
+        // must STILL suppress `boot_var`.
+        mk_patch("cloud_iso_test", "https://provider-b.example/v1", None).apply_to(&mut cfg2);
+        assert_eq!(cfg2.upstreams["cloud_iso_test"].resolve_api_key(), None);
+        mk_patch(
+            "cloud_iso_test",
+            "https://provider-b.example/v1",
+            Some(boot_var),
+        )
+        .apply_to(&mut cfg2);
+        assert_eq!(cfg2.upstreams["cloud_iso_test"].resolve_api_key(), None);
+
+        // Cross-origin update with an explicitly chosen distinct set `api_key_env` resolves it.
+        let mut cfg3 = fresh_cfg.clone();
+        mk_patch(
+            "cloud_iso_test",
+            "https://provider-b.example/v1",
+            Some(set_other_var),
+        )
+        .apply_to(&mut cfg3);
+        assert_eq!(
+            cfg3.upstreams["cloud_iso_test"]
+                .resolve_api_key()
+                .as_deref(),
+            Some("alt-provider-secret")
+        );
+
+        // 4) Punctuation-colliding alias (`cloud-iso-test` vs `cloud_iso_test`) & omit-and-readd
+        // cannot bypass cross-origin suppression.
+        let mut cfg4 = fresh_cfg.clone();
+        mk_patch("cloud-iso-test", "https://provider-b.example/v1", None).apply_to(&mut cfg4);
+        assert_eq!(cfg4.upstreams["cloud-iso-test"].resolve_api_key(), None);
+        SettingsPatch {
+            upstreams: Some(vec![]),
+            ..Default::default()
+        }
+        .apply_to(&mut cfg4);
+        mk_patch("cloud_iso_test", "https://provider-b.example/v1", None).apply_to(&mut cfg4);
+        assert_eq!(cfg4.upstreams["cloud_iso_test"].resolve_api_key(), None);
+
+        // 5) Same-origin update after `clear_api_key: true` (`Some("")` tombstone) cannot
+        // resurrect the cleared boot-time key even via a two-step pivot.
+        let mut cleared_cfg = fresh_cfg;
+        cleared_cfg
+            .upstreams
+            .get_mut("cloud_iso_test")
+            .unwrap()
+            .api_key = Some(String::new());
+        mk_patch(
+            "cloud_iso_test",
+            "https://provider-a.example/v1",
+            Some(set_other_var),
+        )
+        .apply_to(&mut cleared_cfg);
+        mk_patch(
+            "cloud_iso_test",
+            "https://provider-a.example/v1",
+            Some(boot_var),
+        )
+        .apply_to(&mut cleared_cfg);
+        assert_eq!(
+            cleared_cfg.upstreams["cloud_iso_test"].resolve_api_key(),
+            None
+        );
+
+        std::env::remove_var(boot_var);
+        std::env::remove_var(set_other_var);
     }
 }

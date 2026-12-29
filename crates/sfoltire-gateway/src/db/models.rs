@@ -20,6 +20,10 @@ pub struct Session {
     pub last_prompt_tokens: i32,
     #[serde(default)]
     pub last_cached_tokens: i32,
+    /// Resolved context window for this session's current upstream+model
+    /// (S3). NULL = not resolved yet; never a synthetic estimate.
+    #[serde(default)]
+    pub max_ctx_tokens: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]

@@ -150,6 +150,54 @@ sfoltire serve | migrate | doctor | init | integrate | index | watch | mcp | que
 
 Usa `"include_research_docs": true` en `POST /v1/index` o, junto con `"index_root": true`, en `POST /v1/projects` o la herramienta MCP `upsert_project`. Repite la opción en cada escaneo. Un escaneo completo sin ella retira estos archivos del índice. El seguimiento en tiempo real sigue limitado al código.
 
+## Enrutamiento multi-upstream (`/u/<alias>/v1`)
+
+Ruteá cualquier upstream compatible con OpenAI — en la nube o en la LAN — a través de sfoltire,
+para que su tráfico quede registrado, fold-eado y observable igual que el LLM local por defecto.
+Agregá aliases en caliente desde `Configuración → Upstreams adicionales (+ Agregar Upstream)` (`POST /v1/upstreams` escribe `.env` con permisos `0600` + backup `.env.bak` y recarga en memoria sin tocar PostgreSQL) o definilos en `.env` (auto-descubrimiento vía `_URL`; `SFOLTIRE_UPSTREAMS` es JSON opcional, no separado por comas; `default` está reservado para `SFOLTIRE_UPSTREAM`):
+
+```env
+SFOLTIRE_UPSTREAM_OPENROUTER_URL=https://openrouter.ai/api/v1
+SFOLTIRE_UPSTREAM_OPENROUTER_API_KEY=CHANGE_ME
+# Opcionales por alias: _MODEL, _MAX_CTX, _THINKING_MODE, _REASONING_EFFORT_MAP
+SFOLTIRE_UPSTREAM_OPENROUTER_MAX_CTX=163840
+```
+
+Después llamá a `http://127.0.0.1:8083/u/openrouter/v1/chat/completions` (o apuntá cualquier
+cliente compatible con OpenAI a esa base URL). sfoltire resuelve el watermark de fold contra la
+ventana de contexto real del modelo pedido desde el catálogo `/models` del upstream (`min(catalog_ctx, _MAX_CTX)` como techo cuando `_MAX_CTX > 0`, match exacto primero, fallback conservador `min(catalog_min, _MAX_CTX)`, nunca `p99`) y lo persiste por sesión,
+así la UI y la telemetría muestran el denominador verdadero en vez del default global.
+
+Notas:
+- **Google Gemini**: `SFOLTIRE_UPSTREAM_GOOGLE_URL=https://generativelanguage.googleapis.com/v1beta/openai`.
+  Solo funcionan API keys compatibles con OpenAI (o vía OpenRouter); las keys que empiezan con
+  `AQ.` son keys OAuth de suscripción para los clientes propios de Google y ahí se rechazan (400) —
+  y enrutar OAuth de suscripción por clientes de terceros viola los ToS. Creá una API key plain en
+  AI Studio ("Get API key") o usá OpenRouter.
+- **Claude Code** puede rutear localmente por la superficie Anthropic-compatible de sfoltire (`/v1/messages`)
+  sin suscripción paga de Anthropic. Registrá MCP con `claude mcp add --transport http --scope user sfoltire http://127.0.0.1:8083/mcp` y en `~/.claude/settings.json`:
+
+```json
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:8083",
+    "ANTHROPIC_API_KEY": "",
+    "ANTHROPIC_AUTH_TOKEN": "sfoltire-local",
+    "ANTHROPIC_MODEL": "<your-served-model-id>",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "<your-served-model-id>",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "<your-served-model-id>",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "<your-served-model-id>",
+    "CLAUDE_CODE_SUBAGENT_MODEL": "<your-served-model-id>",
+    "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "131072",
+    "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT": "1"
+  }
+}
+```
+
+  `ANTHROPIC_BASE_URL` NO debe terminar en `/v1` (Claude Code agrega `/v1/messages` solo) y
+  `ANTHROPIC_API_KEY` debe ser `""` junto con `ANTHROPIC_AUTH_TOKEN` para que Claude Code nunca caiga en auth de Anthropic.
+  Fijar `CLAUDE_CODE_MAX_CONTEXT_TOKENS` y `CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT: "1"` evita que Claude Code asuma 1M en modelos que no son de Claude. Reiniciá Claude Code después de cambiar `env`.
+
 ## Más información
 
 La referencia técnica completa (rutas HTTP, variables de entorno, detalles de `integrate` y tablas completas de benchmarks) está en [README.md](README.md) (inglés), [CHANGELOG.md](CHANGELOG.md) y en el [dossier interactivo](https://jonidimo.github.io/sfoltire/) (`ES`/`EN`/`PT`/`ZH`).

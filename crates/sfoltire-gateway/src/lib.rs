@@ -31,6 +31,7 @@ pub mod proxy;
 pub mod service;
 pub mod settings;
 pub mod treesitter;
+pub mod upstreams;
 pub mod watch;
 pub mod web;
 

@@ -364,6 +364,8 @@ pub fn router(gateway: Gateway) -> Router {
             get(settings_get).post(settings_post).put(settings_post),
         )
         .route("/v1/settings/test", post(settings_test))
+        .route("/v1/upstreams", get(upstreams_list).post(upstreams_upsert))
+        .route("/v1/upstreams/{alias}", delete(upstreams_delete))
         .route("/v1/sessions", get(list_sessions).post(create_session))
         .route("/v1/sessions/clear", post(clear_sessions))
         .route("/v1/sessions/{id}", delete(delete_session))
@@ -434,7 +436,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn headers_match_token(headers: &HeaderMap, expected: &str) -> bool {
+pub(crate) fn headers_match_token(headers: &HeaderMap, expected: &str) -> bool {
     let expected = expected.trim();
     if expected.is_empty() {
         return false;
@@ -570,11 +572,35 @@ async fn health(
         Some(expected) => headers_match_token(&headers, expected),
         None => true,
     };
-    let exposed_watch_roots = if watch_roots_visible {
-        all_watch_roots
-    } else {
-        Vec::new()
-    };
+    let mut active_flags = json!({
+        "refold_stride": cfg.refold.stride,
+        "pending_max_chars": cfg.refold.pending_max_chars,
+        "refold_activate_pct": cfg.refold.activate_pct,
+        "refold_low_pct": cfg.refold.target_low_pct,
+        "admission_crush_chars": cfg.refold.admission_crush_chars,
+        "tail_truth": cfg.tail_truth,
+        "preserve_prefix_below_watermark": cfg.preserve_prefix_below_watermark,
+        "tail_recall_chars": cfg.tail_recall_chars,
+        "query_guard": cfg.refold.query_guard,
+        "query_guard_graph": cfg.refold.query_guard_graph,
+        "coordinated_epoch": cfg.refold.coordinated_epoch,
+        "loop_break": cfg.loop_break,
+        "length_rescue": cfg.length_rescue,
+        "clean_alias": cfg.clean_alias,
+        "contract_guard": cfg.contract_guard,
+        "syntax_alerts": cfg.syntax_alerts,
+        "max_body_mb": cfg.max_body_mb,
+        "keep_recent_visuals": cfg.keep_recent_visuals,
+        "max_video_tokens": cfg.max_video_tokens,
+        "max_image_edge": cfg.max_image_edge,
+        "retention_days": cfg.retention_days,
+        "watch_roots_count": watch_roots_count,
+    });
+    if watch_roots_visible {
+        if let Some(obj) = active_flags.as_object_mut() {
+            obj.insert("watch_roots".to_string(), json!(all_watch_roots));
+        }
+    }
 
     let status = if db_ok {
         StatusCode::OK
@@ -650,30 +676,7 @@ async fn health(
             },
             "syntax_error_files": syntax_error_files,
             "syntax_errors": syntax_errors,
-            "active_flags": {
-                "refold_stride": cfg.refold.stride,
-                "pending_max_chars": cfg.refold.pending_max_chars,
-                "refold_activate_pct": cfg.refold.activate_pct,
-                "refold_low_pct": cfg.refold.target_low_pct,
-                "admission_crush_chars": cfg.refold.admission_crush_chars,
-                "tail_truth": cfg.tail_truth,
-                "preserve_prefix_below_watermark": cfg.preserve_prefix_below_watermark,
-                "tail_recall_chars": cfg.tail_recall_chars,
-                "query_guard": cfg.refold.query_guard,
-                "query_guard_graph": cfg.refold.query_guard_graph,
-                "coordinated_epoch": cfg.refold.coordinated_epoch,
-                "loop_break": cfg.loop_break,
-                "length_rescue": cfg.length_rescue,
-                "clean_alias": cfg.clean_alias,
-                "contract_guard": cfg.contract_guard,
-                "syntax_alerts": cfg.syntax_alerts,
-                "max_body_mb": cfg.max_body_mb,
-                "keep_recent_visuals": cfg.keep_recent_visuals,
-                "max_video_tokens": cfg.max_video_tokens,
-                "max_image_edge": cfg.max_image_edge,
-                "watch_roots": exposed_watch_roots,
-                "watch_roots_count": watch_roots_count,
-            },
+            "active_flags": active_flags,
         })),
     )
         .into_response()
@@ -1170,8 +1173,8 @@ async fn list_sessions(
     let limit = params
         .get("limit")
         .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(30)
-        .clamp(1, 200);
+        .unwrap_or(50)
+        .clamp(1, 500);
     let since_hours = params
         .get("since_hours")
         .and_then(|v| v.trim().parse::<f64>().ok())
@@ -1179,7 +1182,13 @@ async fn list_sessions(
     let sessions =
         introspect::list_sessions_filtered(&gw.pool, project.as_deref(), limit, since_hours)
             .await?;
-    Ok(Json(json!({ "sessions": sessions })).into_response())
+    let truncated = (sessions.len() as i64) >= limit;
+    Ok(Json(json!({
+        "sessions": sessions,
+        "limit": limit,
+        "truncated": truncated,
+    }))
+    .into_response())
 }
 
 async fn list_projects(State(gw): State<Gateway>) -> Result<Response, GatewayError> {
@@ -1471,9 +1480,35 @@ async fn settings_post(
     .into_response())
 }
 
+async fn upstreams_list(State(gw): State<Gateway>) -> Result<Response, GatewayError> {
+    let cfg = gw.config();
+    Ok(Json(crate::upstreams::list_upstreams(&cfg)).into_response())
+}
+
+async fn upstreams_upsert(
+    State(gw): State<Gateway>,
+    headers: HeaderMap,
+    Json(body): Json<crate::upstreams::UpsertUpstreamInput>,
+) -> Result<Response, GatewayError> {
+    let out = crate::upstreams::upsert_upstream(&gw, &headers, body).await?;
+    Ok(Json(out).into_response())
+}
+
+async fn upstreams_delete(
+    State(gw): State<Gateway>,
+    headers: HeaderMap,
+    Path(alias): Path<String>,
+) -> Result<Response, GatewayError> {
+    let out = crate::upstreams::delete_upstream(&gw, &headers, &alias).await?;
+    Ok(Json(out).into_response())
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct TestSettingsBody {
     upstream_url: Option<String>,
+    /// Optional configured alias to probe using its in-memory API key (only when
+    /// `upstream_url` is omitted or shares the exact origin of the saved alias).
+    upstream_alias: Option<String>,
     embed_url: Option<String>,
     embed_model: Option<String>,
     embed_dim: Option<usize>,
@@ -1486,7 +1521,37 @@ async fn settings_test(
     Json(body): Json<TestSettingsBody>,
 ) -> Result<Response, GatewayError> {
     let mut probe_cfg = (*gw.config()).clone();
-    if let Some(u) = body
+    let mut probe_auth_header: Option<String> = None;
+    if let Some(alias_raw) = body
+        .upstream_alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(profile) = probe_cfg.upstreams.get(alias_raw) {
+            let override_url = body
+                .upstream_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(crate::config::normalize_v1_base_url);
+            let target_url = override_url
+                .clone()
+                .unwrap_or_else(|| profile.base_url.clone());
+            // Security floor: only attach the saved alias API key when probing
+            // the alias's own origin (never exfiltrate to an arbitrary URL).
+            if crate::config::same_origin(&profile.base_url, &target_url) {
+                probe_auth_header = profile.resolve_api_key().map(|k| format!("Bearer {k}"));
+            }
+            probe_cfg.upstream_url = target_url;
+        } else if let Some(u) = body
+            .upstream_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            probe_cfg.upstream_url = crate::config::normalize_v1_base_url(u);
+        }
+    } else if let Some(u) = body
         .upstream_url
         .as_deref()
         .filter(|s| !s.trim().is_empty())
@@ -1511,13 +1576,14 @@ async fn settings_test(
     let upstream_ms = if test_upstream {
         let up_start = Instant::now();
         for path in ["/model", "/models"] {
-            if let Ok(r) = gw
+            let mut req = gw
                 .http
                 .get(format!("{}{path}", probe_cfg.upstream_url))
-                .timeout(Duration::from_millis(2500))
-                .send()
-                .await
-            {
+                .timeout(Duration::from_millis(2500));
+            if let Some(ref auth) = probe_auth_header {
+                req = req.header(header::AUTHORIZATION, auth);
+            }
+            if let Ok(r) = req.send().await {
                 if r.status().is_success() {
                     if let Ok(v) = r.json::<Value>().await {
                         up_model = model_from_value(&v).or_else(|| {
@@ -1751,6 +1817,11 @@ pub(crate) async fn prepare_chat_request(
         body["banned_tokens"] = json!(gw.config().hanzi_ban_ids);
     }
 
+    // Resolve the per-model context window once per request (S1/S2): it feeds
+    // both the session row (`sessions.max_ctx_tokens`, S3) and the multimodal
+    // budget below.
+    let per_model_max_ctx = gw.model_max_ctx_for(&resolved_upstream, Some(&model)).await;
+
     let session_model = qualify_session_model(&resolved_upstream.alias, &model);
     let mut session = if let Some(id) =
         header(headers, "x-sfoltire-session").and_then(|s| Uuid::parse_str(&s).ok())
@@ -1800,6 +1871,14 @@ pub(crate) async fn prepare_chat_request(
         let _ = crate::db::store::update_session_project(&gw.pool, session.id, &project).await;
         session.project = project.clone();
     }
+    // Persist the resolved window for this session (S3). An unknown window
+    // keeps the previous value (NULL = "not yet resolved"), never a synthetic
+    // estimate.
+    if let Some(max_ctx) = per_model_max_ctx {
+        let _ =
+            crate::db::store::update_session_max_ctx(&gw.pool, session.id, Some(max_ctx as i32))
+                .await;
+    }
 
     let stream = body
         .get("stream")
@@ -1830,10 +1909,10 @@ pub(crate) async fn prepare_chat_request(
     } else {
         gw.config().index_allowlist.clone()
     };
-    let max_ctx_tokens = gw
-        .upstream_max_ctx_for(&resolved_upstream)
-        .await
-        .unwrap_or(131_072);
+    // Per-model resolution (S1/S2); 131_072 stays the final fallback when the
+    // window is unknown, preserving the previous behavior for unresolved
+    // upstreams.
+    let max_ctx_tokens = per_model_max_ctx.unwrap_or(131_072);
     let reserve_out = body
         .get("max_tokens")
         .or_else(|| body.get("max_completion_tokens"))
@@ -2488,6 +2567,7 @@ async fn stream_supervised_channel(
 
             let had_visible = telemetry.has_visible_or_tool_output();
             telemetry.feed(&chunk);
+            active_guard.update_stream(telemetry.live_phase(), telemetry.live_received_tokens());
             reasoning_chars = telemetry.reasoning_chars();
 
             let paragraphs = if cfg.loop_break && !tracker.saw_content() {
@@ -2632,6 +2712,7 @@ async fn stream_supervised_channel(
                         &gw,
                         &target_upstream,
                         &request,
+                        Some(terminal_model.as_str()),
                         &plan,
                         &tx,
                         &mut telemetry,
@@ -2682,6 +2763,7 @@ async fn stream_supervised_channel(
                 &gw,
                 &target_upstream,
                 &request,
+                Some(terminal_model.as_str()),
                 &plan,
                 &tx,
                 &mut telemetry,
@@ -2823,6 +2905,7 @@ async fn continue_after_loop(
     gw: &Gateway,
     target_upstream: &ResolvedUpstream,
     request: &Value,
+    fallback_model: Option<&str>,
     plan: &str,
     tx: &tokio::sync::mpsc::Sender<bytes::Bytes>,
     telemetry: &mut SseTelemetry,
@@ -2832,7 +2915,17 @@ async fn continue_after_loop(
     let mut next = request.clone();
     next["stream"] = json!(true);
     crate::proxy::thinking::apply_thinking_off_mode(target_upstream.thinking_mode, &mut next);
-    let upstream_max_ctx = gw.upstream_max_ctx_for(target_upstream).await;
+    let request_model = request
+        .get("model")
+        .and_then(|m| m.as_str())
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .or(fallback_model)
+        .or(target_upstream.default_model.as_deref());
+    let upstream_max_ctx = gw
+        .model_max_ctx_for(target_upstream, request_model)
+        .await
+        .or_else(|| gw.cached_upstream_max_ctx(&target_upstream.alias));
     let effective_max_tokens = resolve_continuation_max_tokens(
         request,
         max_tokens,
@@ -3206,7 +3299,16 @@ async fn truth_report(
         confidence: body.confidence.unwrap_or(1.0),
     };
     let stored = gw.report_fact(fact).await?;
-    Ok((StatusCode::CREATED, Json(stored)).into_response())
+    let hint = crate::db::truth::claimed_prose_next_step_hint(
+        &stored.truth_status,
+        &stored.evidence_ref,
+        stored.id,
+    );
+    let mut payload = serde_json::to_value(&stored)?;
+    if let (Some(h), Some(obj)) = (hint, payload.as_object_mut()) {
+        obj.insert("next_step_hint".to_string(), Value::String(h));
+    }
+    Ok((StatusCode::CREATED, Json(payload)).into_response())
 }
 
 async fn truth_adjudicate(

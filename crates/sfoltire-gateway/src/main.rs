@@ -359,6 +359,10 @@ async fn run(cli: Cli) -> Result<i32, GatewayError> {
             if let Err(e) = gateway.reconcile_embed_space().await {
                 tracing::warn!(error = %e, "initial embed space reconciliation skipped");
             }
+            let _retention_handle = sfoltire_gateway::db::gc::spawn_periodic_retention_gc(
+                gateway.pool.clone(),
+                gateway.config().retention_days,
+            );
 
             let mut specs: Vec<String> = watch_root
                 .iter()

@@ -13,6 +13,7 @@ pub mod failed_attempts;
 pub mod fusion;
 pub mod graph;
 pub mod neardup;
+pub mod redact;
 pub mod refold;
 pub mod regex_guard;
 pub mod rollup;
@@ -38,6 +39,7 @@ pub use contracts::{
 pub use epoch::{BackendKind, EpochPolicy};
 pub use fusion::{dbsf_fuse, rrf_fuse, WeightedRanking};
 pub use graph::{personalized_pagerank, CodeGraph, PprConfig};
+pub use redact::{redact_json_secrets, redact_secrets, redact_secrets_cow, REDACTED_MARKER};
 pub use refold::{
     compute_watermark_tokens, is_error_signal_line, is_folded_stub, plan_refold, FoldingDecision,
     RefoldConfig, RefoldInput,

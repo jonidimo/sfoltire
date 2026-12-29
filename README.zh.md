@@ -150,6 +150,48 @@ sfoltire serve | migrate | doctor | init | integrate | index | watch | mcp | que
 
 使用 `POST /v1/index` 时设置 `"include_research_docs": true`。使用 `POST /v1/projects` 或 MCP 工具 `upsert_project` 时还需设置 `"index_root": true`。每次扫描都需启用此选项，否则全量扫描会从索引中移除这些研究文件。实时监控仍仅适用于代码文件。
 
+## 多上游路由（`/u/<alias>/v1`）
+
+通过 sfoltire 路由任何兼容 OpenAI 的上游——云端或局域网——使其流量像本地默认 LLM 一样被记录、折叠和观察。
+可在 Web UI `设置 → 附加上游别名 (+ 添加上游)` 中在线添加（`POST /v1/upstreams` 以 `0600` 权限原子更新 `.env` 并生成 `.env.bak` 备份，内存即时热加载，密钥绝不写入 PostgreSQL），或在 `.env` 中定义（通过 `_URL` 自动发现；`SFOLTIRE_UPSTREAMS` 为可选 JSON，绝非逗号分隔；保留别名 `default` 始终映射到 `SFOLTIRE_UPSTREAM`）：
+
+```env
+SFOLTIRE_UPSTREAM_OPENROUTER_URL=https://openrouter.ai/api/v1
+SFOLTIRE_UPSTREAM_OPENROUTER_API_KEY=CHANGE_ME
+# 每个别名的可选项：_MODEL、_MAX_CTX、_THINKING_MODE、_REASONING_EFFORT_MAP
+SFOLTIRE_UPSTREAM_OPENROUTER_MAX_CTX=163840
+```
+
+然后调用 `http://127.0.0.1:8083/u/openrouter/v1/chat/completions`（或将任何兼容 OpenAI 的客户端指向该基础 URL）。
+sfoltire 根据上游 `/models` 目录中请求模型的真实上下文窗口解析折叠水位线（设置 `_MAX_CTX > 0` 时按 `min(catalog_ctx, _MAX_CTX)` 作为上限，先精确匹配，保守的 `min(catalog_min, _MAX_CTX)` 回退，绝不使用 `p99`），并按会话持久化，
+因此 UI 和遥测显示真实的分母而不是全局默认值。
+
+注意：
+- **Google Gemini**：`SFOLTIRE_UPSTREAM_GOOGLE_URL=https://generativelanguage.googleapis.com/v1beta/openai`。
+  该 OpenAI 兼容接口仅支持普通 OpenAI 兼容 API 密钥（或通过 OpenRouter 路由）；以 `AQ.` 开头的密钥是 Google 自家客户端的 OAuth 订阅密钥，在那里会被拒绝（400）——
+  并且通过第三方客户端路由订阅 OAuth 违反服务条款。请在 AI Studio 创建普通 API 密钥（"Get API key"）或使用 OpenRouter。
+- **Claude Code** 可以通过 sfoltire 的 Anthropic 兼容接口（`/v1/messages`）本地路由，无需 Anthropic 付费订阅。通过 `claude mcp add --transport http --scope user sfoltire http://127.0.0.1:8083/mcp` 注册 MCP，并在 `~/.claude/settings.json` 中配置：
+
+```json
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:8083",
+    "ANTHROPIC_API_KEY": "",
+    "ANTHROPIC_AUTH_TOKEN": "sfoltire-local",
+    "ANTHROPIC_MODEL": "<your-served-model-id>",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "<your-served-model-id>",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "<your-served-model-id>",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "<your-served-model-id>",
+    "CLAUDE_CODE_SUBAGENT_MODEL": "<your-served-model-id>",
+    "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "131072",
+    "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT": "1"
+  }
+}
+```
+
+  `ANTHROPIC_BASE_URL` 不能以 `/v1` 结尾（Claude Code 自己会追加 `/v1/messages`），且 `ANTHROPIC_API_KEY` 必须与 `ANTHROPIC_AUTH_TOKEN` 配合设为空字符串 `""`，
+  以免 Claude Code 回退到 Anthropic 云端认证。固定 `CLAUDE_CODE_MAX_CONTEXT_TOKENS` 与 `CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT: "1"` 可避免 Claude Code 对非 Claude 模型名默认假定 1M 窗口。更改 `env` 后请重启 Claude Code。
+
 ## 更多信息
 
 完整技术参考（HTTP 路由、环境变量、`integrate` 细节与基准表）请参见 [README.md](README.md)（英文）、[CHANGELOG.md](CHANGELOG.md) 以及四语[交互式报告](https://jonidimo.github.io/sfoltire/)。

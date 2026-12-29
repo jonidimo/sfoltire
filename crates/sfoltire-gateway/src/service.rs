@@ -208,8 +208,17 @@ pub struct UsageReport {
     pub estimated: bool,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct CatalogCacheEntry {
+    pub updated_at: Option<Instant>,
+    pub catalog: Option<HashMap<String, usize>>,
+    pub last_probe_ok: bool,
+}
+
 type UpstreamModelCache = Arc<std::sync::Mutex<HashMap<String, (Instant, Option<String>)>>>;
 type UpstreamCtxCache = Arc<std::sync::Mutex<HashMap<String, (Instant, Option<usize>)>>>;
+type UpstreamModelCatalogCache = Arc<std::sync::Mutex<HashMap<String, CatalogCacheEntry>>>;
+type UpstreamCatalogInflight = Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
 type EmbedPingCache = Arc<std::sync::Mutex<Option<(Instant, bool)>>>;
 type EmbedTelemetryCache =
     Arc<std::sync::Mutex<Option<(Instant, crate::embed::EmbedderTelemetry)>>>;
@@ -228,6 +237,12 @@ const UPSTREAM_CTX_TTL: Duration = Duration::from_secs(60);
 /// after an Ollama cold start the model loads within seconds, and a 60s negative
 /// cache would pin the fallback window for the whole first minute.
 const UPSTREAM_CTX_NEGATIVE_TTL: Duration = Duration::from_secs(3);
+/// The OpenAI-compatible `/models` catalog is stable for minutes: a populated
+/// entry is cached for 5 minutes; a miss is re-probed after 3s so an upstream
+/// that comes back recovers quickly (same pattern as the ctx negative TTL).
+const UPSTREAM_CATALOG_TTL: Duration = Duration::from_secs(300);
+const UPSTREAM_CATALOG_NEGATIVE_TTL: Duration = Duration::from_secs(3);
+const UPSTREAM_CATALOG_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const EMBED_TELEMETRY_TTL: Duration = Duration::from_millis(2000);
 const SHARED_PROJECT_TTL: Duration = Duration::from_millis(1500);
 const PROJECT_ROOTS_TTL: Duration = Duration::from_millis(2000);
@@ -248,6 +263,12 @@ pub struct Gateway {
     pub(crate) upstream_model_cache: UpstreamModelCache,
     /// Short-lived cache for the upstream context ceiling (`max_seq_len` / `n_ctx`).
     pub(crate) upstream_ctx_cache: UpstreamCtxCache,
+    /// OpenAI-compatible `/models` catalog per upstream (`alias|base_url`),
+    /// backing per-model context resolution (S1/S2).
+    pub(crate) upstream_model_catalog_cache: UpstreamModelCatalogCache,
+    /// Per-key single-flight lock preventing concurrent `/models` stampedes and
+    /// stale-`None` TOCTOU overwrites when an upstream is slow or unreachable.
+    pub(crate) upstream_model_catalog_inflight: UpstreamCatalogInflight,
     /// Same idea for the embedder reachability probe.
     pub(crate) embed_ping_cache: EmbedPingCache,
     pub(crate) embed_telemetry_cache: EmbedTelemetryCache,
@@ -259,6 +280,8 @@ pub struct Gateway {
     pub activity: crate::activity::ActivityRegistry,
     /// Bounded LRU cache for `/v1/responses` `previous_response_id` continuation.
     pub(crate) responses_cache: ResponsesLruCache,
+    /// Serializes `.env` + runtime upstream mutations (`POST`/`DELETE /v1/upstreams`).
+    pub(crate) upstream_env_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// llama-server exposes `/props` with `build_info` and a `.gguf` model path;
@@ -317,12 +340,15 @@ impl Gateway {
             watch_roots: Arc::new(std::sync::RwLock::new(Vec::new())),
             upstream_model_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             upstream_ctx_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            upstream_model_catalog_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            upstream_model_catalog_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             embed_ping_cache: Arc::new(std::sync::Mutex::new(None)),
             embed_telemetry_cache: Arc::new(std::sync::Mutex::new(None)),
             shared_project_cache: Arc::new(std::sync::Mutex::new(None)),
             project_roots_cache: Arc::new(std::sync::Mutex::new(None)),
             activity,
             responses_cache: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+            upstream_env_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -410,6 +436,12 @@ impl Gateway {
             g.clear();
         }
         if let Ok(mut g) = self.upstream_ctx_cache.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.upstream_model_catalog_cache.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.upstream_model_catalog_inflight.lock() {
             g.clear();
         }
         if let Ok(mut g) = self.embed_ping_cache.lock() {
@@ -901,6 +933,108 @@ impl Gateway {
         value
     }
 
+    /// Return any still-fresh context ceiling already cached for `alias` without
+    /// issuing new network probes. Used by loop/rescue continuations (`JD-A-003`)
+    /// when `/models` does not advertise per-model windows (e.g. Ollama `/api/ps`).
+    pub(crate) fn cached_upstream_max_ctx(&self, alias: &str) -> Option<usize> {
+        let guard = self.upstream_ctx_cache.lock().ok()?;
+        let (at, value) = guard.get(alias)?;
+        (at.elapsed() < upstream_ctx_cache_ttl(value))
+            .then_some(*value)
+            .flatten()
+    }
+
+    /// Per-model context window resolution (`JD-A-004`):
+    /// 1. `upstream.max_ctx == Some(0)` is the explicit probe-disable sentinel
+    ///    (returns `None` with zero HTTP traffic for cold-start/hermetic tests).
+    /// 2. Otherwise fetch the cached `/models` catalog first and combine it with
+    ///    any positive `SFOLTIRE_UPSTREAM_<ALIAS>_MAX_CTX` ceiling via
+    ///    [`resolve_model_ctx`]: `min(exact_catalog_ctx, ceiling)` for known
+    ///    models (never inflating smaller models upward), `min(catalog_min, ceiling)`
+    ///    for unlisted models (never `p99`), and `ceiling` alone only when the
+    ///    catalog is unavailable or empty.
+    pub async fn model_max_ctx_for(
+        &self,
+        upstream: &ResolvedUpstream,
+        model: Option<&str>,
+    ) -> Option<usize> {
+        if upstream.max_ctx == Some(0) {
+            return None;
+        }
+        let catalog = self.upstream_model_catalog_for(upstream).await;
+        // Session-scoped models are qualified as `{alias}/{model}` while the
+        // catalog advertises bare ids; strip the alias prefix before matching.
+        let model = model.map(|m| m.strip_prefix(&format!("{}/", upstream.alias)).unwrap_or(m));
+        if let Some(resolved) = resolve_model_ctx(&catalog, model, upstream.max_ctx) {
+            return Some(resolved);
+        }
+        // Fallback for local runtimes whose `/v1/models` omits context windows
+        // (Ollama `/api/ps`, llama.cpp `/props`, LM Studio `/api/v0/models`,
+        // TabbyAPI `/v1/model`) when no explicit `_MAX_CTX` ceiling is set.
+        self.upstream_max_ctx_for(upstream).await
+    }
+
+    /// OpenAI-compatible `/models` catalog for one upstream, cached per
+    /// `alias|base_url` (5-minute TTL for a populated catalog, 3-second
+    /// negative retry backoff for a failed/empty probe).
+    ///
+    /// Coalesces concurrent misses per upstream key (`JD-A-001`) so a broken or
+    /// slow upstream cannot trigger a thundering herd or clobber a fresher
+    /// catalog with a delayed `None`.
+    pub async fn upstream_model_catalog_for(
+        &self,
+        upstream: &ResolvedUpstream,
+    ) -> HashMap<String, usize> {
+        let key = format!("{}\u{1}{}", upstream.alias, upstream.base_url);
+        if let Some(hit) = self.read_fresh_catalog_cache(&key) {
+            return hit;
+        }
+        let flight_lock = {
+            let mut guard = self
+                .upstream_model_catalog_inflight
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _flight_guard = flight_lock.lock().await;
+        if let Some(hit) = self.read_fresh_catalog_cache(&key) {
+            return hit;
+        }
+        let fetched = fetch_upstream_model_catalog(self, upstream).await;
+        let mut guard = self
+            .upstream_model_catalog_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = guard.entry(key).or_default();
+        entry.updated_at = Some(Instant::now());
+        match fetched {
+            Some(map) => {
+                entry.last_probe_ok = true;
+                entry.catalog = Some(map.clone());
+                map
+            }
+            None => {
+                entry.last_probe_ok = false;
+                entry.catalog.clone().unwrap_or_default()
+            }
+        }
+    }
+
+    fn read_fresh_catalog_cache(&self, key: &str) -> Option<HashMap<String, usize>> {
+        let guard = self.upstream_model_catalog_cache.lock().ok()?;
+        let entry = guard.get(key)?;
+        let at = entry.updated_at?;
+        let ttl = if entry.last_probe_ok && entry.catalog.as_ref().is_some_and(|m| !m.is_empty()) {
+            UPSTREAM_CATALOG_TTL
+        } else {
+            UPSTREAM_CATALOG_NEGATIVE_TTL
+        };
+        (at.elapsed() < ttl).then(|| entry.catalog.clone().unwrap_or_default())
+    }
+
     /// Files structurally adjacent to the ones the user named, used by the
     /// graph-aware query guard. Cheap fast path: unless the message looks like
     /// it contains a path, no database query runs.
@@ -1316,7 +1450,13 @@ impl Gateway {
             .map(|u| u.thinking_mode)
             .unwrap_or_else(|| active_cfg.thinking_mode());
         refold_cfg.max_ctx_tokens = match upstream {
-            Some(u) => self.upstream_max_ctx_for(u).await.unwrap_or(0),
+            // Per-model resolution (`model_max_ctx_for` probes `/models` first
+            // and falls back to `upstream_max_ctx_for` for local runtimes; `0`
+            // is used only when the upstream window is genuinely unknown).
+            Some(u) => self
+                .model_max_ctx_for(u, effective_model)
+                .await
+                .unwrap_or(0),
             None => self.upstream_max_ctx().await.unwrap_or(0),
         };
 
@@ -1975,12 +2115,19 @@ impl Gateway {
         outcome: &PruneOutcome,
         is_tool_continuation: bool,
     ) -> Result<(), GatewayError> {
+        let expected_stored = sfoltire_core::redact_secrets(content);
         if let Some(previous) = store::last_user_turn(&self.pool, session_id).await? {
-            if previous.content == content && (is_tool_continuation || !previous.answered) {
+            if previous.content == expected_stored && (is_tool_continuation || !previous.answered) {
                 let merged = merge_folded_records(previous.folded_blocks.as_ref(), &outcome.folded);
                 if merged.is_some() {
-                    store::update_message_folds(&self.pool, previous.id, merged.as_ref(), true)
-                        .await?;
+                    let clean_merged = merged.as_ref().map(sfoltire_core::redact_json_secrets);
+                    store::update_message_folds(
+                        &self.pool,
+                        previous.id,
+                        clean_merged.as_ref(),
+                        true,
+                    )
+                    .await?;
                 }
                 store::touch_session(&self.pool, session_id).await?;
                 return Ok(());
@@ -4751,6 +4898,88 @@ pub(crate) fn extract_relevant_snippet_with_span(
         }
     }
     out
+}
+
+/// Resolve the effective context window for one model against an upstream catalog (`JD-A-004`).
+///
+/// Rules:
+/// - `ceiling` (`SFOLTIRE_UPSTREAM_<ALIAS>_MAX_CTX`) acts as a true upper bound
+///   whenever `ceiling > 0` (`Some(0)` is treated as unset / auto-detect):
+///   - Exact positive match in `catalog` -> `min(exact_catalog_ctx, ceiling)`
+///     (never inflates a smaller `4K`/`8K`/`32K`/`128K` model up to `ceiling`).
+///   - Absent (or non-positive) model in `catalog` -> conservative
+///     `min(catalog_min, ceiling)` across positive entries (NEVER first-entry or `p99`).
+/// - Without a positive `ceiling`, returns `exact_catalog_ctx` or `catalog_min`.
+/// - When `catalog` has no positive entries, falls back to `ceiling` (`> 0`) if
+///   configured, or `None` so callers preserve their cold-start fallback semantics.
+pub fn resolve_model_ctx(
+    catalog: &HashMap<String, usize>,
+    model: Option<&str>,
+    ceiling: Option<usize>,
+) -> Option<usize> {
+    let active_ceiling = ceiling.filter(|c| *c > 0);
+    let catalog_ctx = model
+        .and_then(|m| catalog.get(m).copied().filter(|c| *c > 0))
+        .or_else(|| catalog.values().copied().filter(|c| *c > 0).min());
+    match (catalog_ctx, active_ceiling) {
+        (Some(cat), Some(ceil)) => Some(cat.min(ceil)),
+        (Some(cat), None) => Some(cat),
+        (None, Some(ceil)) => Some(ceil),
+        (None, None) => None,
+    }
+}
+
+/// Extract a per-model positive context window across OpenAI-compatible, vLLM,
+/// TabbyAPI, and llama.cpp `/models` entries:
+/// `context_length` -> `max_model_len` -> `/meta/n_ctx` -> `n_ctx`.
+/// Unloaded entries (`null` or `0`) and embedding models are skipped cleanly.
+pub fn parse_upstream_model_catalog(value: &Value) -> Option<HashMap<String, usize>> {
+    let models = value.get("data").and_then(|d| d.as_array())?;
+    let mut catalog = HashMap::new();
+    for entry in models {
+        let Some(id) = entry.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if crate::embed::looks_like_embedding_model(id) {
+            continue;
+        }
+        let candidates = [
+            entry.get("context_length"),
+            entry.get("max_model_len"),
+            entry.pointer("/meta/n_ctx"),
+            entry.get("n_ctx"),
+        ];
+        if let Some(ctx) = candidates
+            .into_iter()
+            .flatten()
+            .find_map(|v| v.as_u64().filter(|n| *n > 0))
+        {
+            catalog.insert(id.to_string(), ctx as usize);
+        }
+    }
+    (!catalog.is_empty()).then_some(catalog)
+}
+
+/// Fetch the upstream's OpenAI-compatible `/models` catalog under a single
+/// end-to-end wall-clock timeout covering both headers and JSON body read (`JD-A-001`).
+async fn fetch_upstream_model_catalog(
+    gw: &Gateway,
+    upstream: &ResolvedUpstream,
+) -> Option<HashMap<String, usize>> {
+    let value: Value = tokio::time::timeout(UPSTREAM_CATALOG_PROBE_TIMEOUT, async {
+        let response = upstream
+            .apply_auth(gw.http.get(upstream.models_url()))
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        response.json::<Value>().await.ok()
+    })
+    .await
+    .ok()??;
+    parse_upstream_model_catalog(&value)
 }
 
 async fn fetch_upstream_max_ctx_for(gw: &Gateway, upstream: &ResolvedUpstream) -> Option<usize> {

@@ -103,6 +103,8 @@ pub fn chunk_new_block_with_target(
     block: &NewMemoryBlock,
     prose_target_chars: usize,
 ) -> Vec<PreparedChunk> {
+    let clean_raw = sfoltire_core::redact_secrets_cow(&block.raw_content);
+    let clean_summary = sfoltire_core::redact_secrets_cow(&block.folded_summary);
     chunk_block_with_target(
         ChunkInput {
             mem_id: &block.mem_id,
@@ -110,8 +112,8 @@ pub fn chunk_new_block_with_target(
             path: &block.path,
             symbol: &block.symbol,
             block_line_start: block.line_start,
-            raw_content: &block.raw_content,
-            folded_summary: &block.folded_summary,
+            raw_content: &clean_raw,
+            folded_summary: &clean_summary,
         },
         prose_target_chars,
     )

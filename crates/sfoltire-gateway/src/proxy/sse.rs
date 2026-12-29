@@ -30,6 +30,10 @@ pub struct SseTelemetry {
     /// Incremental reasoning length: avoids an O(n) `chars().count()` on every
     /// chunk in the runaway-reasoning ceiling check.
     reasoning_chars: usize,
+    content_chars: usize,
+    tool_args_chars: usize,
+    live_phase: Option<&'static str>,
+    in_inline_think_tag: bool,
     estimated_prompt_tokens: usize,
     /// The upstream actually reported prompt tokens; a character estimate must
     /// never override real telemetry.
@@ -105,6 +109,31 @@ impl SseTelemetry {
 
     pub fn reasoning_chars(&self) -> usize {
         self.reasoning_chars
+    }
+
+    /// Current live generation phase (`"prefill"`, `"thinking"`, `"content"`, or `"tool_call"`).
+    pub fn live_phase(&self) -> &'static str {
+        self.live_phase.unwrap_or("prefill")
+    }
+
+    /// Live received completion token count (upstream `usage.completion_tokens`
+    /// when reported mid-stream, else deterministic `chars / 4` live counter).
+    pub fn live_received_tokens(&self) -> u64 {
+        if let Some(reported) = self
+            .usage
+            .as_ref()
+            .and_then(|u| u.get("completion_tokens"))
+            .and_then(|v| v.as_u64())
+            .filter(|&n| n > 0)
+        {
+            return reported;
+        }
+        let total_chars = self.content_chars + self.reasoning_chars + self.tool_args_chars;
+        if total_chars == 0 {
+            0
+        } else {
+            total_chars.div_ceil(4) as u64
+        }
     }
 
     /// Anchor TTFT to the proxy request start rather than to the telemetry task.
@@ -192,13 +221,22 @@ impl SseTelemetry {
             if let Some(text) = source.get("content").and_then(|c| c.as_str()) {
                 if !text.is_empty() {
                     self.mark_first_token();
+                    self.content_chars += text.chars().count();
                     self.content.push_str(text);
+                    if self.content.contains("<think>") && !self.content.contains("</think>") {
+                        self.in_inline_think_tag = true;
+                        self.live_phase = Some("thinking");
+                    } else {
+                        self.in_inline_think_tag = false;
+                        self.live_phase = Some("content");
+                    }
                 }
             }
             if let Some(arr) = source.get("tool_calls").and_then(|t| t.as_array()) {
                 if !arr.is_empty() {
                     self.mark_first_token();
                     self.saw_tool_calls = true;
+                    self.live_phase = Some("tool_call");
                     for tc in arr {
                         let idx = tc
                             .get("index")
@@ -217,6 +255,7 @@ impl SseTelemetry {
                         if let Some(args_piece) =
                             tc.pointer("/function/arguments").and_then(|v| v.as_str())
                         {
+                            self.tool_args_chars += args_piece.chars().count();
                             let buf = &mut self.tool_calls[idx].1;
                             if buf.len() < 220 && !args_piece.is_empty() {
                                 let rem = 220usize.saturating_sub(buf.len());
@@ -232,6 +271,7 @@ impl SseTelemetry {
                         self.mark_first_token();
                         self.reasoning_chars += text.chars().count();
                         self.reasoning.push_str(text);
+                        self.live_phase = Some("thinking");
                     }
                 }
             }

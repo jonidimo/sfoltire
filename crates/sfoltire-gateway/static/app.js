@@ -142,11 +142,11 @@ const I18N = {
     connect_copy_json: "Copiar JSON",
     connect_copied: "{{label}} copiado al portapapeles.",
     connect_copy_failed: "Falló la copia — {{error}}",
-    connect_docker_note: "sfoltire se está ejecutando dentro de Docker — los comandos usan `docker exec` contra el contenedor. Si renombraste el contenedor, reemplazá `sfoltire` por el nombre real.",
+    connect_docker_note: "sfoltire se está ejecutando dentro de Docker (contenedor `{{container}}`) — los comandos usan `docker exec -i {{container}} sfoltire mcp`. Podés fijar `SFOLTIRE_CONTAINER_NAME` si usás un alias distinto al HOSTNAME.",
     connect_runtime_failed: "No se pudo obtener la información de runtime del gateway — {{error}}; se usan valores derivados de la URL.",
     connect_skill_download: "Descargar SKILL.md",
     connect_endpoint_line: "Endpoint activo {{endpoint}}/v1 · binario {{exe}} · directorio de trabajo {{cwd}}",
-    connect_endpoint_line_docker: "Endpoint activo {{endpoint}}/v1 · ejecutando dentro de Docker (comando `docker exec`)",
+    connect_endpoint_line_docker: "Endpoint activo {{endpoint}}/v1 · contenedor Docker `{{container}}` (`docker exec`)",
     range_all: "Todo",
     splitter_tip: "Arrastrá para redimensionar · Doble clic para restaurar",
     btn_reset_layout: "Restaurar diseño",
@@ -197,6 +197,38 @@ const I18N = {
     confirm_revoke_verified: "¿Revocar el hecho VERIFIED_TRUE (Tier >= 2) #{{id}}?\n\nSe marcará como SUPERSEDED mediante baja lógica auditada (force=true).",
     truth_revoked_ok: "Hecho #{{id}} revocado lógicamente.",
     ctx_inspect: "Inspeccionar expediente",
+    upstreams_section_title: "Upstreams adicionales (/u/<alias>/v1)",
+    upstreams_section_note: "Las API keys se escriben en .env (0600, backup .env.bak) y se recargan en memoria al instante — nunca se guardan en PostgreSQL.",
+    upstreams_empty: "No hay aliases adicionales configurados todavía.",
+    upstreams_btn_add: "+ Agregar Upstream",
+    upstreams_btn_save_alias: "Guardar alias",
+    upstreams_btn_copy_env: "Copiar bloque .env",
+    upstreams_key_set: "API key configurada",
+    upstreams_key_none: "sin API key (passthrough)",
+    upstreams_saved_ok: "Upstream /u/{{alias}}/v1 activo en memoria y guardado en .env.",
+    upstreams_saved_mem_only: "Upstream /u/{{alias}}/v1 activo en memoria (.env de solo lectura — copiá el bloque .env para persistir tras reiniciar).",
+    upstreams_deleted_ok: "Upstream '{{alias}}' eliminado.",
+    upstreams_confirm_delete: "¿Eliminar el upstream '{{alias}}' (/u/{{alias}}/v1)?",
+    upstreams_alias_label: "Alias ([a-z0-9_-]+, ej. openrouter)",
+    upstreams_url_label: "Base URL OpenAI-compatible",
+    upstreams_key_label: "API Key (solo .env / memoria, opcional)",
+    upstreams_ctx_label: "Techo Max Context (0 = catálogo /models)",
+    upstreams_model_label: "Modelo por defecto (opcional)",
+    upstreams_thinking_label: "Modo thinking",
+    truth_btn_copy_refute: "Copiar Prompt de Refutación",
+    truth_btn_copy_refute_tip: "Copiar un prompt de auditoría de solo lectura para que otra IA/modelo verifique o refute este hecho vía MCP",
+    truth_refute_prompt_intro: "Auditoría epistémica de solo lectura (NO modifiques archivos del repositorio). Verificá de forma independiente el siguiente hecho registrado en sfoltire:",
+    truth_refute_prompt_steps: "Inspeccioná el código real del repositorio (usando `code_inspect`, `search_hybrid`, `count_exact` o lectura de archivos) y registrá tu hallazgo en el MCP de sfoltire:\n1. Si una evidencia determinista lo confirma: `truth_adjudicate(op=\"witness\", fact_id={{id}}, project=\"{{project}}\", witness_ref=\"file:<ruta>#Lx-Ly\" | \"code:<mem_id>\" | \"count_exact:<modo>:<patrón>:<N>\")`\n2. Si el código lo contradice o su alcance es excesivo: `truth_adjudicate(op=\"challenge\", fact_id={{id}}, project=\"{{project}}\", proposition=\"<refutación precisa>\", citations=[\"file:<ruta>#Lx-Ly\"], crux_cmd=\"<comando verificable>\")`\n3. Si ya existe disputa activa: `truth_adjudicate(op=\"dossier\", fact_id={{id}}, project=\"{{project}}\")` seguido de `truth_adjudicate(op=\"verdict\", ...)`.",
+    sessions_truncated_note: "Mostrando las {{count}} sesiones más recientes (límite activo: {{limit}}).",
+    sessions_btn_load_more: "Cargar más",
+    version_banner_text: "sfoltire actualizado a v{{version}} (offline · local).",
+    version_banner_changelog: "Ver CHANGELOG",
+    version_banner_releases: "Releases",
+    version_banner_dismiss: "Entendido",
+    stream_phase_prefill: "prefill",
+    stream_phase_thinking: "razonando",
+    stream_phase_content: "respondiendo",
+    stream_phase_tool_call: "tool_call",
   },
   en: {
     tagline: "context gateway · 4-leg hybrid RAG · multi-agent blackboard",
@@ -332,11 +364,11 @@ const I18N = {
     connect_copy_json: "Copy JSON",
     connect_copied: "{{label}} copied to clipboard.",
     connect_copy_failed: "Copy failed — {{error}}",
-    connect_docker_note: "sfoltire is running inside Docker — commands use `docker exec` against the container. If you customized the container name, replace `sfoltire` with your container name.",
+    connect_docker_note: "sfoltire is running inside Docker (container `{{container}}`) — commands use `docker exec -i {{container}} sfoltire mcp`. Set `SFOLTIRE_CONTAINER_NAME` if your container name differs from HOSTNAME.",
     connect_runtime_failed: "Could not load runtime info from the gateway — {{error}}; falling back to URL-derived values.",
     connect_skill_download: "Download SKILL.md",
     connect_endpoint_line: "Active endpoint {{endpoint}}/v1 · binary {{exe}} · working directory {{cwd}}",
-    connect_endpoint_line_docker: "Active endpoint {{endpoint}}/v1 · running inside Docker (`docker exec` command)",
+    connect_endpoint_line_docker: "Active endpoint {{endpoint}}/v1 · Docker container `{{container}}` (`docker exec`)",
     range_all: "All",
     splitter_tip: "Drag to resize · Double-click to reset",
     btn_reset_layout: "Reset Layout",
@@ -387,6 +419,259 @@ const I18N = {
     confirm_revoke_verified: "Revoke active VERIFIED_TRUE (Tier >= 2) fact #{{id}}?\n\nIt will be marked SUPERSEDED via audited soft-revocation (force=true).",
     truth_revoked_ok: "Fact #{{id}} soft-revoked.",
     ctx_inspect: "Inspect dossier",
+    upstreams_section_title: "Additional Upstreams (/u/<alias>/v1)",
+    upstreams_section_note: "API keys are written atomically to .env (0600, .env.bak backup) and hot-reloaded in memory — never stored in PostgreSQL.",
+    upstreams_empty: "No additional upstream aliases configured yet.",
+    upstreams_btn_add: "+ Add Upstream",
+    upstreams_btn_save_alias: "Save alias",
+    upstreams_btn_copy_env: "Copy .env block",
+    upstreams_key_set: "API key configured",
+    upstreams_key_none: "no API key (passthrough)",
+    upstreams_saved_ok: "Upstream /u/{{alias}}/v1 hot-reloaded and saved to .env.",
+    upstreams_saved_mem_only: "Upstream /u/{{alias}}/v1 hot-reloaded in memory (.env not writable — copy the .env block to persist across restarts).",
+    upstreams_deleted_ok: "Upstream '{{alias}}' deleted.",
+    upstreams_confirm_delete: "Delete upstream '{{alias}}' (/u/{{alias}}/v1)?",
+    upstreams_alias_label: "Alias ([a-z0-9_-]+, e.g. openrouter)",
+    upstreams_url_label: "OpenAI-compatible Base URL",
+    upstreams_key_label: "API Key (.env / in-memory only, optional)",
+    upstreams_ctx_label: "Max Context Ceiling (0 = /models catalog)",
+    upstreams_model_label: "Default model (optional)",
+    upstreams_thinking_label: "Thinking mode",
+    truth_btn_copy_refute: "Copy Refutation Prompt",
+    truth_btn_copy_refute_tip: "Copy a concise read-only audit prompt instructing another AI/model to inspect the repo and submit truth_adjudicate via MCP",
+    truth_refute_prompt_intro: "Read-only epistemic audit (do NOT edit repository files). Independently verify or refute the following sfoltire Truth Ledger claim:",
+    truth_refute_prompt_steps: "Inspect the actual repository (using `code_inspect`, `search_hybrid`, `count_exact`, or read-only file reads) and submit your finding via sfoltire MCP:\n1. If confirmed by deterministic code/data: `truth_adjudicate(op=\"witness\", fact_id={{id}}, project=\"{{project}}\", witness_ref=\"file:<path>#Lx-Ly\" | \"code:<mem_id>\" | \"count_exact:<mode>:<pattern>:<N>\")`\n2. If contradicted or over-broad in scope: `truth_adjudicate(op=\"challenge\", fact_id={{id}}, project=\"{{project}}\", proposition=\"<precise counter-claim>\", citations=[\"file:<path>#Lx-Ly\"], crux_cmd=\"<verifiable command>\")`\n3. If an active dispute exists: `truth_adjudicate(op=\"dossier\", fact_id={{id}}, project=\"{{project}}\")` then `truth_adjudicate(op=\"verdict\", ...)`.",
+    sessions_truncated_note: "Showing the {{count}} most recent sessions (active limit: {{limit}}).",
+    sessions_btn_load_more: "Load more",
+    version_banner_text: "sfoltire updated to v{{version}} (offline · local).",
+    version_banner_changelog: "View CHANGELOG",
+    version_banner_releases: "Releases",
+    version_banner_dismiss: "Dismiss",
+    stream_phase_prefill: "prefill",
+    stream_phase_thinking: "thinking",
+    stream_phase_content: "content",
+    stream_phase_tool_call: "tool_call",
+  },
+  pt: {
+    tagline: "gateway de contexto · RAG híbrido de 4 pernas · quadro multi-agente",
+    project_label: "KB",
+    btn_settings: "Configurações",
+    btn_connect: "Conectar clientes",
+    btn_selfcheck: "Auto-Check",
+    btn_report: "Relatório",
+    auto_label: "Auto",
+    tab_sessions: "Sessões",
+    nav_toggle: "Recolher / expandir barra lateral",
+    kb_picker_tip: "Base de conhecimento ativa (namespace do projeto)",
+    lang_tip: "Idioma da interface",
+    btn_selfcheck_tip: "Auto-verificação ao vivo não destrutiva do PostgreSQL HNSW, embedder CPU, LLM upstream e busca RRF de 4 vias",
+    btn_report_tip: "Baixar um relatório Markdown com estatísticas do banco, flags ativos, economia por sessão e Ledger da Verdade",
+    btn_settings_tip: "URLs de upstream/embedder, idioma, formato de data e parâmetros do ReFold",
+    btn_connect_tip: "URL do proxy e JSON pronto para copiar (MCP, OpenCode, Open WebUI) mais download do SKILL.md",
+    policies_label: "Políticas",
+    theme_to_light: "Claro",
+    theme_to_dark: "Escuro",
+    kv_safe: "KV-safe (<{{pct}}%)",
+    kv_safe_tip: "Sem dobras e pico de contexto abaixo da marca d'água de {{pct}}%: o prefixo (cache KV) é preservado intacto, sem economia a exibir.",
+    about_title: "Sobre o sfoltire",
+    about_version: "Versão",
+    about_stack: "Stack em execução",
+    client_drop_tip: "Queda de prompt no cliente (o sfoltire não dobrou nada neste turno)",
+    compaction_tip: "Compactação do sfoltire (queda >=10% com dobra ativa)",
+    col_updated_tip: "Data e hora da última atividade da sessão (Clique para ordenar)",
+    col_model_tip: "Identificador do modelo LLM enviado pelo cliente (Clique para ordenar)",
+    col_msgs_tip: "Total de mensagens registradas nesta sessão (Clique para ordenar)",
+    col_ctx_tip: "Tokens de prompt ativos vs teto de contexto do backend e compactações reais do sfoltire (Clique para ordenar)",
+    col_cache_tip: "Percentual médio de acerto de cache KV de prefixo — maior valor significa prefill mais rápido (Clique para ordenar)",
+    col_folded_tip: "Blocos grandes únicos dobrados na memória episódica do PostgreSQL pelo ReFold (Clique para ordenar)",
+    col_saved_tip: "Tokens estimados de prompt economizados via dobra/compressão (Clique para ordenar)",
+    col_toks_tip: "Velocidade média de geração em tokens de saída por segundo (Clique para ordenar)",
+    col_ttft_tip: "Time To First Token — latência do início da requisição até o primeiro token gerado (Clique para ordenar)",
+    job_open_session_tip: "Clique para abrir a sessão ao vivo",
+    job_open_kb_tip: "Clique para abrir os blocos do projeto",
+    tab_search: "Busca 4-Pernas",
+    tab_truth: "Quadro e Pins",
+    tab_kbs: "Knowledge Bases",
+    tab_compare: "Comparador",
+    tab_graph: "Grafo",
+    tab_system: "Sistema e CPU",
+    sessions_title: "Sessões",
+    btn_clear_sessions: "Limpar",
+    btn_clear_view: "Limpar",
+    btn_refresh: "Atualizar",
+    messages_title: "Mensagens",
+    role_all: "Todos",
+    only_pruned: "Somente dobrados",
+    recent_blocks_title: "Blocos recentes",
+    btn_reindex: "Reindexar Projeto",
+    search_query_label: "Consulta (código, símbolo ou linguagem natural)",
+    global_search_label: "Global multi-KB (*)",
+    exclude_folds_label: "Ocultar rascunhos de sessão (think/tool)",
+    btn_search: "Buscar",
+    truth_title: "Quadro Epistêmico Multi-Agente e Pins Vivos",
+    btn_filter: "Filtrar",
+    report_fact_title: "Registrar Fato / Injetar Pin Vivo no Prompt",
+    btn_preset_pin: "+ Pin Vivo no Prompt",
+    pin_hint: "Dica: Use o predicado \"pin\" ou \"live_*\" com VERIFIED_TRUE para injetar correções vivas no final do prompt (0% de invalidação do cache KV).",
+    btn_save_fact: "Salvar Fato / Pin",
+    kbs_title: "Knowledge Bases (RAG Híbrido de 4 Pernas)",
+    btn_reset_db: "Resetar Banco",
+    kb_new_title: "+ Nova / Importar KB",
+    kb_index_now: "Indexar pasta root_path agora",
+    kb_activate_now: "Ativar padrão Proxy/MCP",
+    btn_create_kb: "Criar / Importar KB",
+    compare_title: "Comparador Lado a Lado de KBs e Blocos Dobrados",
+    btn_compare: "Comparar",
+    graph_title: "Inspetor do Grafo de Conhecimento (4.ª Perna PPR)",
+    btn_build_doc_graph: "Construir Grafo Docs/Sessão",
+    btn_rebuild_ast: "Reindexar AST + Grafo",
+    graph_hubs_title: "Nós Mais Conectados (Hubs)",
+    graph_edges_title: "Amostra de Arestas (origem → destino)",
+    system_title: "Atividade ao Vivo, CPU Embedder e Serviços",
+    btn_reembed_all: "Atualizar / Gerar Todos Embeddings (1024d)",
+    embed_queues_title: "Filas de Embedding e Cobertura 1024d por KB",
+    jobs_title: "Streams LLM em Voo e Tarefas em Background",
+    idle: "Ocioso",
+    working: "Trabalhando",
+    select_session: "Selecione uma sessão.",
+    no_sessions: "Não há sessões para este projeto.",
+    no_blocks: "Não há blocos para este projeto.",
+    no_facts: "Não há fatos para este filtro.",
+    settings_modal_title: "Configurações (LAN / Windows / UI / ReFold)",
+    kpi_verified: "VERIFICADOS",
+    kpi_verified_sub: "Verdades ativas ({{pins}} pins na cauda)",
+    kpi_claimed: "HIPÓTESES (CLAIMED)",
+    kpi_claimed_sub: "{{contested}} em disputa · {{consensus}} consenso T1",
+    kpi_stale: "OBSOLETOS / SUBSTITUÍDOS",
+    kpi_stale_sub: "Invalidados automaticamente ao editar arquivo",
+    kpi_falsified: "REFUTADOS (FALSIFIED)",
+    kpi_falsified_sub: "Registros refutados",
+    kpi_agents: "AGENTES / MODELOS",
+    kpi_agents_sub: "{{cross}} verificações entre agentes",
+    st_VERIFIED_TRUE: "VERIFICADO",
+    st_CLAIMED: "HIPÓTESE",
+    st_STALE: "OBSOLETO",
+    st_SUPERSEDED: "SUBSTITUÍDO",
+    st_FALSIFIED: "REFUTADO",
+    ctx_open: "Ver / Abrir",
+    ctx_copy: "Copiar",
+    ctx_cut: "Cortar",
+    ctx_paste: "Colar",
+    ctx_select_all: "Selecionar tudo",
+    ctx_clear_field: "Limpar campo",
+    ctx_delete: "Excluir",
+    watermark: "marca d'água",
+    btn_test: "Testar",
+    btn_testing: "Testando…",
+    probe_ok: "OK — {{model}}",
+    probe_unreachable: "INACESSÍVEL — verifique a URL, o serviço e o firewall",
+    probe_failed: "Falha na sonda — {{error}}",
+    probe_model_missing: "(modelo não informado)",
+    probe_ctx: "ctx: {{ctx}}",
+    probe_ctx_mismatch: "Aviso: Max Context Override ({{override}}) excede o contexto detectado ({{detected}}) — o runtime descartará o que ultrapassar a janela real.",
+    settings_db_note: "As configurações salvas aqui ficam no PostgreSQL e sobrescrevem o .env.",
+    settings_hysteresis_error: "Histerese invertida: target_low_pct deve ser menor que activate_pct (quando ambos forem maiores que 0).",
+    connect_modal_title: "Conectar Clientes e MCP",
+    connect_flow_hint: "Cliente → sfoltire {{endpoint}} → Ollama / LM Studio / llama.cpp",
+    connect_tab_mcp: "Clientes MCP (mcpServers)",
+    connect_tab_opencode: "OpenCode",
+    connect_tab_openwebui: "Open WebUI",
+    connect_note_mcp_native: "Mescle no JSON MCP do cliente — Cline, Roo Code, Claude Code, LM Studio, MinAgent, Cherry Studio. `cwd` fixa o diretório de trabalho para que `sfoltire mcp` encontre o mesmo .env.",
+    connect_note_mcp_docker: "Mescle no JSON MCP do cliente — Cline, Roo Code, Claude Code, LM Studio, MinAgent, Cherry Studio. O comando usa `docker exec` contra o contêiner em execução.",
+    connect_note_opencode: "Adicione um provedor sfoltire SEPARADO e mantenha o provedor ollama nativo intacto — alterar seu baseURL quebra a descoberta /api/tags com UnsupportedPackageError.",
+    connect_note_openwebui: "Configurações de Admin → Conexões → OpenAI API → adicione esta URL e chave, depois selecione o modelo.",
+    connect_proxy_url: "URL do Proxy",
+    connect_copy_url: "Copiar URL",
+    connect_copy_json: "Copiar JSON",
+    connect_copied: "{{label}} copiado para a área de transferência.",
+    connect_copy_failed: "Falha ao copiar — {{error}}",
+    connect_docker_note: "O sfoltire está rodando no Docker (contêiner `{{container}}`) — os comandos usam `docker exec -i {{container}} sfoltire mcp`. Defina `SFOLTIRE_CONTAINER_NAME` se o nome diferir do HOSTNAME.",
+    connect_runtime_failed: "Não foi possível obter informações de runtime do gateway — {{error}}; usando valores derivados da URL.",
+    connect_skill_download: "Baixar SKILL.md",
+    connect_endpoint_line: "Endpoint ativo {{endpoint}}/v1 · binário {{exe}} · diretório de trabalho {{cwd}}",
+    connect_endpoint_line_docker: "Endpoint ativo {{endpoint}}/v1 · contêiner Docker `{{container}}` (`docker exec`)",
+    range_all: "Tudo",
+    splitter_tip: "Arraste para redimensionar · Clique duplo para restaurar",
+    btn_reset_layout: "Restaurar layout",
+    layout_reset_ok: "Layout restaurado para o padrão.",
+    msg_no_visible_text: "(sem texto visível — apenas raciocínio ou chamadas de ferramentas)",
+    st_CONTESTED: "EM DISPUTA",
+    st_CONSENSUS_SUPPORTED: "CONSENSO",
+    tier_tip_T0: "T0 — Afirmação não verificada",
+    tier_tip_T1: "T1 — Evidência de observação ou citação",
+    tier_tip_T2: "T2 — Evidência verificável de execução / teste",
+    tier_tip_T3: "T3 — Evidência determinística / autoritativa",
+    search_regex_label: "Regex (opcional)",
+    search_expand_label: "Expandir termos (separados por vírgula)",
+    search_empty_err: "Digite uma consulta ou expressão regular.",
+    connect_tab_http_mcp: "HTTP MCP / Claude & Codex",
+    connect_note_http_mcp: "Use o endpoint nativo Streamable HTTP MCP ou os tradutores diretos Anthropic (/v1/messages) e OpenAI Responses (/v1/responses).",
+    connect_tab_cloud: "Cloud Upstreams (/u/<alias>/v1)",
+    connect_note_cloud: "Roteie provedores na nuvem (OpenCode, OpenRouter, Anthropic, OpenAI) pelo sfoltire para ativar ReFold, EpochPolicy, Pins Vivos e registro completo em Sessões. Cabeçalhos Authorization passam apenas em memória sem tocar no PostgreSQL.",
+    truth_include_revoked: "Incluir revogados",
+    truth_include_revoked_tip: "Mostrar fatos revogados logicamente e substituídos com metadados de auditoria",
+    truth_detail_title: "Dossiê Epistêmico",
+    truth_detail_close: "Fechar",
+    truth_detail_loading: "Carregando dossiê…",
+    truth_detail_postulated: "O que é postulado (Proposição e Escopo)",
+    truth_detail_witnesses: "Por que foi verificado (Testemunhas Determinísticas)",
+    truth_detail_graph: "Grafo Argumentativo e Vereditos Cross-Family",
+    truth_detail_no_witnesses: "Sem testemunhas determinísticas anexadas. Promova a T3 usando mem:<id>[#Lx-Ly|#json:/ptr=val], code:<id>[#Lx-Ly], file:<caminho>, event:<event_id> ou count_exact:<modo>[@<escopo>]:<padrão>:<N>.",
+    truth_detail_no_edges: "Sem arestas argumentativas ou vereditos registrados ainda.",
+    truth_detail_downgrade_label: "Motivo de rebaixamento para CLAIMED",
+    truth_detail_revoked_label: "Revogação lógica auditada",
+    truth_detail_entailment: "Declaração de implicação",
+    truth_detail_open_mem: "Abrir bloco",
+    truth_detail_empty_value: "Valor JSON completo",
+    truth_detail_cluster: "Cluster",
+    truth_detail_confidence: "Confiança",
+    truth_detail_falsifier: "Falsificador",
+    truth_detail_crux: "Comando crux",
+    truth_detail_deps: "Depende de",
+    truth_detail_scope: "Escopo ATMS",
+    truth_detail_edges: "Arestas do Grafo",
+    truth_detail_adjudications: "Vereditos Cegos (Dual-Pass)",
+    truth_detail_verified_rust: "Verificado pelo Rust",
+    truth_detail_swap_ok: "Consistente (swap)",
+    truth_detail_swap_fail: "Rejeitado / viés",
+    truth_detail_pending: "Pendente",
+    truth_detail_inspect_peer: "Inspecionar",
+    truth_detail_revoked_badge: "REVOGADO",
+    confirm_revoke_verified: "Revogar o fato ativo VERIFIED_TRUE (Tier >= 2) #{{id}}?\n\nSerá marcado como SUPERSEDED por revogação lógica auditada (force=true).",
+    truth_revoked_ok: "Fato #{{id}} revogado logicamente.",
+    ctx_inspect: "Inspecionar dossiê",
+    upstreams_section_title: "Upstreams Adicionais (/u/<alias>/v1)",
+    upstreams_section_note: "As API keys são gravadas atomicamente no .env (0600, backup .env.bak) e recarregadas em memória — nunca são salvas no PostgreSQL.",
+    upstreams_empty: "Nenhum alias adicional configurado ainda.",
+    upstreams_btn_add: "+ Adicionar Upstream",
+    upstreams_btn_save_alias: "Salvar alias",
+    upstreams_btn_copy_env: "Copiar bloco .env",
+    upstreams_key_set: "API key configurada",
+    upstreams_key_none: "sem API key (passthrough)",
+    upstreams_saved_ok: "Upstream /u/{{alias}}/v1 recarregado em memória e salvo no .env.",
+    upstreams_saved_mem_only: "Upstream /u/{{alias}}/v1 ativo em memória (.env somente leitura — copie o bloco .env para persistir após reiniciar).",
+    upstreams_deleted_ok: "Upstream '{{alias}}' removido.",
+    upstreams_confirm_delete: "Excluir o upstream '{{alias}}' (/u/{{alias}}/v1)?",
+    upstreams_alias_label: "Alias ([a-z0-9_-]+, ex. openrouter)",
+    upstreams_url_label: "Base URL compatível com OpenAI",
+    upstreams_key_label: "API Key (somente .env / memória, opcional)",
+    upstreams_ctx_label: "Teto Max Context (0 = catálogo /models)",
+    upstreams_model_label: "Modelo padrão (opcional)",
+    upstreams_thinking_label: "Modo thinking",
+    truth_btn_copy_refute: "Copiar Prompt de Refutação",
+    truth_btn_copy_refute_tip: "Copiar um prompt de auditoria somente leitura para outra IA/modelo inspecionar o repositório e enviar truth_adjudicate via MCP",
+    truth_refute_prompt_intro: "Auditoria epistêmica somente leitura (NÃO edite arquivos do repositório). Verifique ou refute de forma independente o seguinte fato no sfoltire:",
+    truth_refute_prompt_steps: "Inspecione o repositório real (usando `code_inspect`, `search_hybrid`, `count_exact` ou leitura de arquivos) e registre sua conclusão via MCP do sfoltire:\n1. Se confirmado por evidência determinística: `truth_adjudicate(op=\"witness\", fact_id={{id}}, project=\"{{project}}\", witness_ref=\"file:<caminho>#Lx-Ly\" | \"code:<mem_id>\" | \"count_exact:<modo>:<padrão>:<N>\")`\n2. Se contradito ou com escopo excessivo: `truth_adjudicate(op=\"challenge\", fact_id={{id}}, project=\"{{project}}\", proposition=\"<contra-afirmação precisa>\", citations=[\"file:<caminho>#Lx-Ly\"], crux_cmd=\"<comando verificável>\")`\n3. Se já houver disputa ativa: `truth_adjudicate(op=\"dossier\", fact_id={{id}}, project=\"{{project}}\")` seguido de `truth_adjudicate(op=\"verdict\", ...)`.",
+    sessions_truncated_note: "Exibindo as {{count}} sessões mais recentes (limite ativo: {{limit}}).",
+    sessions_btn_load_more: "Carregar mais",
+    version_banner_text: "sfoltire atualizado para v{{version}} (offline · local).",
+    version_banner_changelog: "Ver CHANGELOG",
+    version_banner_releases: "Releases",
+    version_banner_dismiss: "Dispensar",
+    stream_phase_prefill: "prefill",
+    stream_phase_thinking: "pensando",
+    stream_phase_content: "respondendo",
+    stream_phase_tool_call: "tool_call",
   },
   zh: {
     tagline: "上下文网关 · 四路混合 RAG · 多智能体黑板",
@@ -522,11 +807,11 @@ const I18N = {
     connect_copy_json: "复制 JSON",
     connect_copied: "{{label}} 已复制到剪贴板。",
     connect_copy_failed: "复制失败 — {{error}}",
-    connect_docker_note: "sfoltire 正在 Docker 容器内运行 — 命令通过 `docker exec` 调用容器。如果自定义了容器名，请将 `sfoltire` 替换为你的容器名。",
+    connect_docker_note: "sfoltire 正在 Docker 容器 `{{container}}` 内运行 — 命令使用 `docker exec -i {{container}} sfoltire mcp`。若容器名与 HOSTNAME 不同可设置 `SFOLTIRE_CONTAINER_NAME`。",
     connect_runtime_failed: "无法从网关获取运行时信息 — {{error}}；已回退为从 URL 派生的值。",
     connect_skill_download: "下载 SKILL.md",
     connect_endpoint_line: "当前端点 {{endpoint}}/v1 · 二进制文件 {{exe}} · 工作目录 {{cwd}}",
-    connect_endpoint_line_docker: "当前端点 {{endpoint}}/v1 · 在 Docker 容器内运行（`docker exec` 命令）",
+    connect_endpoint_line_docker: "当前端点 {{endpoint}}/v1 · Docker 容器 `{{container}}`（`docker exec`）",
     range_all: "全部",
     splitter_tip: "拖动调整宽度 · 双击重置",
     btn_reset_layout: "重置布局",
@@ -577,6 +862,38 @@ const I18N = {
     confirm_revoke_verified: "确认撤销生效中的 VERIFIED_TRUE（Tier >= 2）事实 #{{id}}？\n\n将通过已审计逻辑撤销标记为 SUPERSEDED（force=true）。",
     truth_revoked_ok: "事实 #{{id}} 已逻辑撤销。",
     ctx_inspect: "查看档案",
+    upstreams_section_title: "附加上游别名 (/u/<alias>/v1)",
+    upstreams_section_note: "API 密钥以原子方式写入 .env（0600 权限，自动备份 .env.bak）并在内存中即时热加载——绝不存入 PostgreSQL。",
+    upstreams_empty: "尚未配置附加上游别名。",
+    upstreams_btn_add: "+ 添加上游",
+    upstreams_btn_save_alias: "保存别名",
+    upstreams_btn_copy_env: "复制 .env 配置块",
+    upstreams_key_set: "已配置 API 密钥",
+    upstreams_key_none: "无密钥（客户端透传）",
+    upstreams_saved_ok: "上游 /u/{{alias}}/v1 已热加载并写入 .env。",
+    upstreams_saved_mem_only: "上游 /u/{{alias}}/v1 已在内存中热加载（.env 不可写——请复制 .env 配置块以便重启后保留）。",
+    upstreams_deleted_ok: "上游 '{{alias}}' 已删除。",
+    upstreams_confirm_delete: "确认删除上游 '{{alias}}' (/u/{{alias}}/v1)？",
+    upstreams_alias_label: "别名 ([a-z0-9_-]+，如 openrouter)",
+    upstreams_url_label: "OpenAI 兼容基础 URL",
+    upstreams_key_label: "API 密钥（仅写入 .env / 内存，可选）",
+    upstreams_ctx_label: "最大上下文上限 (0 = /models 目录检测)",
+    upstreams_model_label: "默认模型（可选）",
+    upstreams_thinking_label: "思考开关模式",
+    truth_btn_copy_refute: "复制反驳审计提示词",
+    truth_btn_copy_refute_tip: "复制只读审计提示词，供另一 AI/模型检查仓库并通过 MCP 提交 truth_adjudicate",
+    truth_refute_prompt_intro: "只读认识论审计（请勿修改仓库文件）。请独立核实或反驳 sfoltire 真值账本中的以下声明：",
+    truth_refute_prompt_steps: "请直接检查仓库源码（使用 `code_inspect`、`search_hybrid`、`count_exact` 或只读文件读取），并通过 sfoltire MCP 提交结论：\n1. 若有确定性证据支持：`truth_adjudicate(op=\"witness\", fact_id={{id}}, project=\"{{project}}\", witness_ref=\"file:<path>#Lx-Ly\" | \"code:<mem_id>\" | \"count_exact:<mode>:<pattern>:<N>\")`\n2. 若与源码矛盾或作用域过宽：`truth_adjudicate(op=\"challenge\", fact_id={{id}}, project=\"{{project}}\", proposition=\"<精确反驳命题>\", citations=[\"file:<path>#Lx-Ly\"], crux_cmd=\"<可验证命令>\")`\n3. 若已处于争议状态：先调用 `truth_adjudicate(op=\"dossier\", fact_id={{id}}, project=\"{{project}}\")`，再提交 `truth_adjudicate(op=\"verdict\", ...)`。",
+    sessions_truncated_note: "当前显示最近 {{count}} 个会话（上限：{{limit}}）。",
+    sessions_btn_load_more: "加载更多",
+    version_banner_text: "sfoltire 已更新至 v{{version}}（100% 离线本地运行）。",
+    version_banner_changelog: "查看更新日志",
+    version_banner_releases: "版本发布",
+    version_banner_dismiss: "关闭",
+    stream_phase_prefill: "预填充",
+    stream_phase_thinking: "思考中",
+    stream_phase_content: "输出中",
+    stream_phase_tool_call: "工具调用",
   },
 };
 
@@ -587,6 +904,8 @@ const state = {
   lang: localStorage.getItem("sfoltire.lang") || "es",
   dateFormat: localStorage.getItem("sfoltire.dateFormat") || "24h",
   sessionsRange: localStorage.getItem("sfoltire.sessionsRange") || "all",
+  sessionsLimit: 0,
+  sessionsTruncated: false,
   langSyncedOnce: Boolean(localStorage.getItem("sfoltire.lang")),
   auto: localStorage.getItem("sfoltire.auto") !== "0",
   health: null,
@@ -1359,6 +1678,99 @@ function fmtTime(iso) {
   return `${D}/${M}/${Y} ${H}:${m}:${s}`;
 }
 
+function fmtCompactTime(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  const now = new Date();
+  const M = pad2(d.getMonth() + 1);
+  const D = pad2(d.getDate());
+  const H = pad2(d.getHours());
+  const m = pad2(d.getMinutes());
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) return `${H}:${m}`;
+  if (d.getFullYear() === now.getFullYear()) {
+    return state.dateFormat === "iso" || state.dateFormat === "us"
+      ? `${M}-${D} ${H}:${m}`
+      : `${D}/${M} ${H}:${m}`;
+  }
+  const yy = String(d.getFullYear()).slice(-2);
+  return state.dateFormat === "iso" ? `${yy}-${M}-${D}` : `${D}/${M}/${yy}`;
+}
+
+function defaultSessionsLimitForRange(range) {
+  return range === "all" || Number(range) >= 168 ? 200 : 100;
+}
+
+function effectiveSessionCompactions(session) {
+  return Number(session?.folded_count || 0) > 0 ? Number(session?.compaction_count || 0) : 0;
+}
+
+function renderVersionBanner() {
+  const banner = $("#version-banner");
+  const ver = state.health?.version;
+  if (!banner || !ver) return;
+  const lastSeen = localStorage.getItem("last_seen_version");
+  if (lastSeen === ver) {
+    banner.hidden = true;
+    return;
+  }
+  const hadPriorLocalState =
+    Boolean(lastSeen) ||
+    Boolean(localStorage.getItem("sfoltire.project")) ||
+    Boolean(localStorage.getItem("sfoltire.lang")) ||
+    Boolean(localStorage.getItem("sfoltire.theme"));
+  if (!hadPriorLocalState) {
+    localStorage.setItem("last_seen_version", ver);
+    banner.hidden = true;
+    return;
+  }
+  banner.hidden = false;
+  banner.replaceChildren(
+    h(
+      "div",
+      { class: "row" },
+      badge(`v${ver}`, "assistant"),
+      h("span", {}, t("version_banner_text").replace("{{version}}", ver)),
+      h(
+        "a",
+        {
+          class: "link-btn",
+          href: "https://github.com/jonidimo/sfoltire/blob/main/CHANGELOG.md",
+          target: "_blank",
+          rel: "noopener noreferrer",
+        },
+        t("version_banner_changelog")
+      ),
+      h(
+        "a",
+        {
+          class: "link-btn",
+          href: "https://github.com/jonidimo/sfoltire/releases",
+          target: "_blank",
+          rel: "noopener noreferrer",
+        },
+        t("version_banner_releases")
+      )
+    ),
+    h(
+      "button",
+      {
+        type: "button",
+        class: "sm",
+        onclick: () => {
+          localStorage.setItem("last_seen_version", ver);
+          banner.hidden = true;
+        },
+      },
+      t("version_banner_dismiss")
+    )
+  );
+}
+
 function short(text, limit) {
   const value = text === null || text === undefined ? "" : String(text);
   return value.length > limit ? value.slice(0, limit) + "…" : value;
@@ -1494,6 +1906,15 @@ function effectiveMaxCtx() {
       state.settings?.detected_max_ctx ||
       131072
   );
+}
+
+// Per-session denominator: the session's real upstream context window (resolved
+// per requested model by the gateway, persisted in sessions.max_ctx_tokens) when
+// available, else the global default-upstream value. Fixes the wrong global
+// "131.1K" shown on /u/<alias>/v1 sessions.
+function sessionMaxCtx(session) {
+  const per = Number(session?.max_ctx_tokens || 0);
+  return per > 0 ? per : effectiveMaxCtx();
 }
 
 function activeContextSession() {
@@ -1719,6 +2140,7 @@ async function refreshStatus() {
   }
   if (!state.project) state.project = currentProject();
   renderProjectSelect();
+  renderVersionBanner();
   renderPills();
   renderActivityPill();
   renderFlags();
@@ -1730,7 +2152,7 @@ function renderSavedCell(session) {
   const savedChars = Number(session.saved_chars || 0);
   const folded = Number(session.folded_count || 0);
   if (savedChars <= 0) {
-    const maxCtx = effectiveMaxCtx();
+    const maxCtx = sessionMaxCtx(session);
     const peak = Number(session.peak_prompt_tokens || session.last_prompt_tokens || 0);
     const wmFrac = Number(state.health?.active_flags?.refold_activate_pct ?? 0.45);
     const wmPct = Math.round(wmFrac * 100);
@@ -1742,12 +2164,17 @@ function renderSavedCell(session) {
     return cell("0", "num muted");
   }
   const tokEst = savedTokensFromChars(savedChars);
-  const pctVal = Number(session.saved_pct || session.block_saved_pct || 0);
+  const liveTok = Number(session.last_prompt_tokens || session.peak_prompt_tokens || 0);
+  const pctVal =
+    liveTok > 0 && tokEst > 0
+      ? (100 * tokEst) / (liveTok + tokEst)
+      : Number(session.saved_pct || session.block_saved_pct || 0);
   const cumTok = savedTokensFromChars(session.cumulative_saved_chars || savedChars);
   const tip = [
     `Unique blocks folded: ${num(session.folded_count)}`,
-    `Unique corpus saved: ${num(savedChars)} / ${num(session.original_chars || savedChars)} chars (~${num(tokEst)} tok, ${pct(session.block_saved_pct || pctVal)} block compression)`,
-    `Multi-turn prefill avoided: ~${num(cumTok)} tok (${pct(pctVal)} effective prompt reduction)`,
+    `Live-window reduction: ~${num(tokEst)} saved / (~${num(liveTok)} live + ~${num(tokEst)} saved) = ${pct(pctVal)}`,
+    `Unique corpus saved: ${num(savedChars)} / ${num(session.original_chars || savedChars)} chars (${pct(session.block_saved_pct || pctVal)} block compression)`,
+    `Multi-turn prefill avoided: ~${num(cumTok)} tok`,
   ].join("\n");
   return h(
     "td",
@@ -1758,11 +2185,11 @@ function renderSavedCell(session) {
 }
 
 function renderContextCell(session) {
-  const maxCtx = effectiveMaxCtx();
+  const maxCtx = sessionMaxCtx(session);
   const live = Number(session.last_prompt_tokens || 0);
   const peak = Number(session.peak_prompt_tokens || live);
   const cached = Number(session.last_cached_tokens || 0);
-  const compactions = Number(session.compaction_count || 0);
+  const compactions = effectiveSessionCompactions(session);
   if (live <= 0) return cell("—", "num muted");
   const ratio = maxCtx > 0 ? Math.min(1, live / maxCtx) : 0;
   const pctVal = Math.round(ratio * 100);
@@ -1796,6 +2223,9 @@ function renderSessions() {
     sessions: state.sessions,
     sel: state.selectedSession,
     maxCtx: effectiveMaxCtx(),
+    trunc: state.sessionsTruncated,
+    lim: state.sessionsLimit,
+    lang: state.lang,
   };
   if (!state.sessions.length) {
     if (unchanged("sessions", sig)) return;
@@ -1806,6 +2236,7 @@ function renderSessions() {
   }
   if (unchanged("sessions", sig)) return;
   const rows = state.sessions.map((session) => {
+    const fullTs = fmtTime(session.last_activity);
     const row = h(
       "tr",
       {
@@ -1814,7 +2245,7 @@ function renderSessions() {
         "data-ctx-id": session.id,
         title: `Session ${session.id} · Prompt Σ ${num(session.total_prompt_tokens)} tok · Cached ${num(session.total_cached_tokens)} tok (Right-click for actions)`,
       },
-      cell(fmtTime(session.last_activity)),
+      h("td", { title: fullTs }, fmtCompactTime(session.last_activity)),
       h("td", { class: "mono model-cell cell-ellipsis", title: session.model || "" }, session.model || "—"),
       cell(num(session.message_count), "num"),
       renderContextCell(session),
@@ -1851,7 +2282,37 @@ function renderSessions() {
     "sessions"
   );
   tbl.classList.add("tbl-sessions");
-  host.replaceChildren(tbl);
+  const activeLimit = state.sessionsLimit || defaultSessionsLimitForRange(state.sessionsRange);
+  if (state.sessionsTruncated || state.sessions.length >= activeLimit) {
+    const note = h(
+      "div",
+      { class: "sessions-trunc-note" },
+      h(
+        "span",
+        { class: "muted" },
+        t("sessions_truncated_note")
+          .replace("{{count}}", num(state.sessions.length))
+          .replace("{{limit}}", num(activeLimit))
+      ),
+      activeLimit < 500
+        ? h(
+            "button",
+            {
+              type: "button",
+              class: "sm",
+              onclick: () => {
+                state.sessionsLimit = Math.min(500, activeLimit + 150);
+                refreshSessions().catch(report);
+              },
+            },
+            t("sessions_btn_load_more")
+          )
+        : null
+    );
+    host.replaceChildren(tbl, note);
+  } else {
+    host.replaceChildren(tbl);
+  }
   renderPills();
   renderSessionContextPanel();
 }
@@ -1896,13 +2357,15 @@ async function clearSessions() {
 }
 
 async function refreshSessions() {
-  const params = new URLSearchParams({ limit: "40" });
+  const activeLimit = state.sessionsLimit || defaultSessionsLimitForRange(state.sessionsRange);
+  const params = new URLSearchParams({ limit: String(activeLimit) });
   if (currentProject()) params.set("project", currentProject());
   if (state.sessionsRange && state.sessionsRange !== "all") {
     params.set("since_hours", state.sessionsRange);
   }
   const data = await api("/v1/sessions?" + params.toString());
   state.sessions = data.sessions || [];
+  state.sessionsTruncated = Boolean(data.truncated) || state.sessions.length >= activeLimit;
   renderSessions();
 }
 
@@ -2051,7 +2514,8 @@ function renderSessionContextPanel() {
     host.replaceChildren();
     return;
   }
-  const maxCtx = Math.max(1024, effectiveMaxCtx());
+  const sessMeta = (state.sessions || []).find((s) => s.id === state.selectedSession);
+  const maxCtx = Math.max(1024, sessionMaxCtx(sessMeta));
   const flags = state.health?.active_flags || {};
   const highPct = Number(flags.refold_activate_pct ?? 0.45);
   const lowPct = Number(flags.refold_low_pct ?? 0.25);
@@ -2061,7 +2525,6 @@ function renderSessionContextPanel() {
     .slice()
     .sort((a, b) => Number(a.id || 0) - Number(b.id || 0));
 
-  const sessMeta = (state.sessions || []).find((s) => s.id === state.selectedSession);
   const inUse = turns.length
     ? Number(turns[turns.length - 1].prompt_tokens || 0)
     : Number(sessMeta?.last_prompt_tokens || 0);
@@ -2107,8 +2570,10 @@ function renderSessionContextPanel() {
       }
     }
   }
-  if (!turns.length && sessMeta) {
-    compactionCount = sessionFolded > 0 ? Number(sessMeta.compaction_count || 0) : 0;
+  if (sessMeta) {
+    compactionCount = sessionFolded > 0
+      ? Math.max(compactionCount, effectiveSessionCompactions(sessMeta))
+      : 0;
   }
 
   const ratio = inUse / maxCtx;
@@ -3087,6 +3552,45 @@ async function openTruthDetail(factId, quiet) {
   }
 }
 
+function buildFactRefutationPrompt(detail) {
+  const f = detail?.fact || {};
+  const proj = f.project || currentProject() || "sfoltire";
+  const tier = formatEvidenceTier(f.evidence_tier) || "T0";
+  const status =
+    f.adjudication_state === "CONTESTED" || f.adjudication_state === "CONSENSUS_SUPPORTED"
+      ? f.adjudication_state
+      : f.truth_status || "CLAIMED";
+  const polarity = f.polarity || "AFFIRMS";
+  const scopeObj =
+    f.scope_json && typeof f.scope_json === "object" && !Array.isArray(f.scope_json)
+      ? f.scope_json
+      : {};
+  const scopeText = Object.keys(scopeObj).length ? JSON.stringify(scopeObj) : "{}";
+  const deps = Array.isArray(f.depends_on_paths) && f.depends_on_paths.length
+    ? f.depends_on_paths.join(", ")
+    : "—";
+  const lines = [
+    t("truth_refute_prompt_intro"),
+    "",
+    `- Fact ID: #${f.id} (project="${proj}", status=${status}, tier=${tier}, polarity=${polarity})`,
+    `- Subject / Predicate: ${f.subject || "—"} · ${f.predicate || "—"}`,
+    `- Claim / Proposition: ${f.proposition_text || `${f.subject || ""} ${f.predicate || ""}`.trim()}`,
+    `- Value JSON: ${JSON.stringify(f.value_json ?? null)}`,
+    `- Scope: ${scopeText}`,
+    `- Reported Evidence: ${f.evidence_ref || f.evidence_type || "none"}`,
+    `- Depends on Paths: ${deps}`,
+  ];
+  if (f.falsifier_text) lines.push(`- Falsifier: ${f.falsifier_text}`);
+  if (f.crux_cmd) lines.push(`- Crux Command: ${f.crux_cmd}`);
+  lines.push(
+    "",
+    t("truth_refute_prompt_steps")
+      .replaceAll("{{id}}", String(f.id))
+      .replaceAll("{{project}}", proj)
+  );
+  return lines.join("\n");
+}
+
 function renderTruthDetail(detail) {
   const panel = $("#truth-detail-panel");
   if (!panel || !detail || !detail.fact) return;
@@ -3097,6 +3601,7 @@ function renderTruthDetail(detail) {
       : f.truth_status;
   const tier = formatEvidenceTier(f.evidence_tier) || "T0";
   const tierTip = t("tier_tip_" + tier);
+  const tierLabel = tierTip && tierTip.startsWith(tier) ? tierTip : `${tier} · ${tierTip}`;
   const confPct = `${Math.round(Number(f.confidence || 0) * 100)}%`;
   const authorParts = [f.author_agent || "—"];
   if (f.author_model) authorParts.push(f.author_model);
@@ -3107,7 +3612,7 @@ function renderTruthDetail(detail) {
     { class: "truth-meta-chips" },
     h("strong", { class: "mono" }, `${t("truth_detail_title")} #${f.id}`),
     h("span", { class: "status-chip " + displayStatus, title: displayStatus }, statusLabel(displayStatus)),
-    h("span", { class: "tier-badge", title: tierTip }, `${tier} · ${tierTip}`),
+    h("span", { class: "tier-badge", title: tierTip }, tierLabel),
     badge(`${t("truth_detail_confidence")}: ${confPct}`),
     badge(authorParts.join(" · "), "user"),
     f.topic_cluster_id != null
@@ -3121,6 +3626,16 @@ function renderTruthDetail(detail) {
     h(
       "div",
       { class: "row" },
+      h(
+        "button",
+        {
+          type: "button",
+          class: "sm",
+          title: t("truth_btn_copy_refute_tip"),
+          onclick: () => copyToClipboard(buildFactRefutationPrompt(detail), t("truth_btn_copy_refute")).catch(report),
+        },
+        t("truth_btn_copy_refute")
+      ),
       h(
         "button",
         {
@@ -3516,6 +4031,7 @@ async function submitFact(event) {
 function selectProject(project) {
   state.project = project;
   state.selectedSession = "";
+  state.sessionsLimit = 0;
   state.messages = [];
   closeTruthDetail();
   state.sigs = {};
@@ -4336,6 +4852,21 @@ function renderSystem() {
     const items = [];
 
     for (const r of activeReqs) {
+      const rawPhase = String(r.phase || "prefill");
+      const phaseKey = "stream_phase_" + rawPhase;
+      const phaseLabel = I18N.es[phaseKey] ? t(phaseKey) : rawPhase;
+      const phaseTone =
+        rawPhase === "thinking"
+          ? "user"
+          : rawPhase === "tool_call"
+            ? "tool"
+            : rawPhase === "content"
+              ? "assistant"
+              : "pruned";
+      const recTok = Number(r.received_tokens || 0);
+      const elapsedSec = Number(r.elapsed_ms || 0) / 1000;
+      const liveRate =
+        recTok > 0 && elapsedSec >= 0.4 ? ` · ${(recTok / elapsedSec).toFixed(1)} tok/s` : "";
       items.push(
         h(
           "div",
@@ -4349,8 +4880,9 @@ function renderSystem() {
             { class: "msg-head" },
             badge("LLM STREAM", "assistant"),
             h("strong", { class: "mono" }, `${r.project} · ${r.model}`),
-            badge(r.phase, "pruned"),
-            h("span", { class: "muted" }, `${(Number(r.elapsed_ms || 0) / 1000).toFixed(1)}s elapsed · session ${String(r.session_id).slice(0, 8)}`)
+            badge(phaseLabel, phaseTone),
+            recTok > 0 ? badge(`~${num(recTok)} tok`, "assistant") : null,
+            h("span", { class: "muted" }, `${elapsedSec.toFixed(1)}s elapsed${liveRate} · session ${String(r.session_id).slice(0, 8)}`)
           )
         )
       );
@@ -4390,6 +4922,262 @@ function renderSystem() {
 
 // ── settings modal (LAN / Windows / i18n / ReFold) ─────────────────────────
 
+async function copyToClipboard(text, label) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.setAttribute("readonly", "");
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.appendChild(area);
+      area.select();
+      document.execCommand("copy");
+      area.remove();
+    }
+    toast(t("connect_copied").replace("{{label}}", label));
+  } catch (err) {
+    toast(t("connect_copy_failed").replace("{{error}}", err.message), true);
+  }
+}
+
+function buildAdditionalUpstreamsSection() {
+  const listHost = h("div", { class: "upstreams-list" });
+  const fallbackBox = h("div", { class: "hint-box warn", style: "display:none" });
+  const addBox = h("div", { class: "upstream-add-box", style: "display:none" });
+
+  const inAlias = h("input", {
+    type: "text",
+    placeholder: "openrouter",
+    oninput: () => {
+      const cleaned = inAlias.value.toLowerCase().replace(/[^a-z0-9_-]/g, "");
+      if (inAlias.value !== cleaned) inAlias.value = cleaned;
+    },
+  });
+  const inUrl = h("input", { type: "text", placeholder: "https://openrouter.ai/api/v1" });
+  const inKey = h("input", { type: "password", placeholder: "CHANGE_ME (optional)" });
+  const inCtx = h("input", { type: "number", min: "0", value: "0", title: "0 = auto-detect per model from /models catalog" });
+  const inModel = h("input", { type: "text", placeholder: "anthropic/claude-sonnet-4 (optional)" });
+  const inThinking = h(
+    "select",
+    {},
+    h("option", { value: "" }, "auto"),
+    h("option", { value: "openai_effort" }, "openai_effort (OpenAI / OpenRouter / vLLM)"),
+    h("option", { value: "ollama" }, "ollama"),
+    h("option", { value: "tabby" }, "tabby (TabbyAPI / ExLlama)"),
+    h("option", { value: "llamacpp" }, "llamacpp (llama-server)"),
+    h("option", { value: "none" }, "none")
+  );
+
+  const buildDraftSnippet = () => {
+    const alias = (inAlias.value || "alias").trim() || "alias";
+    const envKey = alias.replace(/[-.]/g, "_").toUpperCase();
+    const lines = [
+      `# sfoltire upstream: ${alias} (/u/${alias}/v1)`,
+      `SFOLTIRE_UPSTREAM_${envKey}_URL=${inUrl.value.trim() || "https://openrouter.ai/api/v1"}`,
+    ];
+    if (inKey.value.trim()) lines.push(`SFOLTIRE_UPSTREAM_${envKey}_API_KEY=CHANGE_ME`);
+    const ctx = Number(inCtx.value) || 0;
+    if (ctx > 0) lines.push(`SFOLTIRE_UPSTREAM_${envKey}_MAX_CTX=${ctx}`);
+    if (inModel.value.trim()) lines.push(`SFOLTIRE_UPSTREAM_${envKey}_MODEL=${inModel.value.trim()}`);
+    if (inThinking.value) lines.push(`SFOLTIRE_UPSTREAM_${envKey}_THINKING_MODE=${inThinking.value}`);
+    return lines.join("\n");
+  };
+
+  const renderList = (items) => {
+    if (!items || !items.length) {
+      listHost.replaceChildren(h("div", { class: "muted settings-note" }, t("upstreams_empty")));
+      return;
+    }
+    const rows = items.map((u) => {
+      const probeHint = h("div", { class: "hint-box probe-hint", style: "display:none" });
+      const testBtn = h(
+        "button",
+        {
+          type: "button",
+          class: "sm",
+          onclick: async () => {
+            probeHint.style.display = "block";
+            probeHint.classList.remove("bad", "warn");
+            probeHint.textContent = t("btn_testing");
+            try {
+              const res = await api("/v1/settings/test", {
+                method: "POST",
+                body: JSON.stringify({ scope: "upstream", upstream_alias: u.alias }),
+              });
+              const r = res.upstream || {};
+              const model = r.model || t("probe_model_missing");
+              probeHint.textContent = r.ok
+                ? t("probe_ok").replace("{{model}}", model) +
+                  (r.latency_ms != null ? ` · ${r.latency_ms} ms` : "") +
+                  (res.detected_max_ctx ? ` · ${t("probe_ctx").replace("{{ctx}}", num(res.detected_max_ctx))}` : "")
+                : t("probe_unreachable");
+              probeHint.classList.toggle("bad", !r.ok);
+            } catch (err) {
+              probeHint.textContent = t("probe_failed").replace("{{error}}", err.message);
+              probeHint.classList.add("bad");
+            }
+          },
+        },
+        t("btn_test")
+      );
+      const copyEnvBtn = h(
+        "button",
+        {
+          type: "button",
+          class: "sm",
+          onclick: () => copyToClipboard(u.env_snippet || "", `.env (${u.alias})`).catch(report),
+        },
+        t("upstreams_btn_copy_env")
+      );
+      const delBtn = h(
+        "button",
+        {
+          type: "button",
+          class: "sm danger",
+          onclick: async () => {
+            if (!window.confirm(t("upstreams_confirm_delete").replace("{{alias}}", u.alias))) return;
+            const res = await api(`/v1/upstreams/${encodeURIComponent(u.alias)}`, { method: "DELETE" });
+            toast(t("upstreams_deleted_ok").replace("{{alias}}", u.alias));
+            renderList(res.upstreams || []);
+          },
+        },
+        t("ctx_delete")
+      );
+      return h(
+        "div",
+        { class: "upstream-row" },
+        h(
+          "div",
+          { class: "upstream-row-head" },
+          h(
+            "div",
+            { class: "upstream-row-meta" },
+            h("strong", { class: "mono" }, `/u/${u.alias}/v1`),
+            h("span", { class: "muted mono" }, `→ ${u.url || u.base_url}`),
+            badge(u.has_api_key ? t("upstreams_key_set") : t("upstreams_key_none"), u.has_api_key ? "assistant" : "pruned"),
+            u.max_ctx ? badge(`max ${num(u.max_ctx)}`, "tool") : null,
+            u.model ? badge(u.model, "user") : null
+          ),
+          h("div", { class: "upstream-row-actions" }, testBtn, copyEnvBtn, delBtn)
+        ),
+        probeHint
+      );
+    });
+    listHost.replaceChildren(...rows);
+  };
+
+  const loadList = async () => {
+    const res = await api("/v1/upstreams");
+    renderList(res.upstreams || []);
+  };
+
+  const saveAliasBtn = h(
+    "button",
+    {
+      type: "button",
+      class: "sm primary",
+      onclick: async () => {
+        const payload = {
+          alias: inAlias.value.trim(),
+          url: inUrl.value.trim(),
+          max_ctx: Number(inCtx.value) || 0,
+          model: inModel.value.trim() || undefined,
+          thinking_mode: inThinking.value || undefined,
+        };
+        if (inKey.value.trim()) payload.api_key = inKey.value.trim();
+        const res = await api("/v1/upstreams", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        inKey.value = "";
+        renderList(res.upstreams || []);
+        if (res.env_persisted === false && res.env_snippet) {
+          fallbackBox.style.display = "block";
+          fallbackBox.replaceChildren(
+            h("div", {}, t("upstreams_saved_mem_only").replace("{{alias}}", res.upstream?.alias || payload.alias)),
+            h("pre", { class: "code-block mt-8" }, res.env_snippet),
+            h(
+              "button",
+              {
+                type: "button",
+                class: "sm mt-8",
+                onclick: () => copyToClipboard(res.env_snippet, ".env").catch(report),
+              },
+              t("upstreams_btn_copy_env")
+            )
+          );
+          toast(t("upstreams_saved_mem_only").replace("{{alias}}", res.upstream?.alias || payload.alias));
+        } else {
+          fallbackBox.style.display = "none";
+          addBox.style.display = "none";
+          inAlias.value = "";
+          inUrl.value = "";
+          inModel.value = "";
+          inCtx.value = "0";
+          toast(t("upstreams_saved_ok").replace("{{alias}}", res.upstream?.alias || payload.alias));
+        }
+      },
+    },
+    t("upstreams_btn_save_alias")
+  );
+
+  const copyDraftEnvBtn = h(
+    "button",
+    {
+      type: "button",
+      class: "sm",
+      onclick: () => copyToClipboard(buildDraftSnippet(), ".env").catch(report),
+    },
+    t("upstreams_btn_copy_env")
+  );
+
+  addBox.replaceChildren(
+    h(
+      "div",
+      { class: "form-grid compact" },
+      h("label", { class: "field" }, t("upstreams_alias_label"), inAlias),
+      h("label", { class: "field" }, t("upstreams_url_label"), inUrl),
+      h("label", { class: "field" }, t("upstreams_key_label"), inKey),
+      h("label", { class: "field" }, t("upstreams_ctx_label"), inCtx),
+      h("label", { class: "field" }, t("upstreams_model_label"), inModel),
+      h("label", { class: "field" }, t("upstreams_thinking_label"), inThinking)
+    ),
+    h("div", { class: "row mt-8" }, saveAliasBtn, copyDraftEnvBtn)
+  );
+
+  const toggleAddBtn = h(
+    "button",
+    {
+      type: "button",
+      class: "sm",
+      onclick: () => {
+        addBox.style.display = addBox.style.display === "none" ? "block" : "none";
+      },
+    },
+    t("upstreams_btn_add")
+  );
+
+  loadList().catch(report);
+
+  return h(
+    "div",
+    { class: "settings-section" },
+    h(
+      "div",
+      { class: "upstream-row-head" },
+      h("h3", {}, t("upstreams_section_title")),
+      toggleAddBtn
+    ),
+    h("p", { class: "muted settings-note" }, t("upstreams_section_note")),
+    listHost,
+    fallbackBox,
+    addBox
+  );
+}
+
 async function openSettingsModal() {
   const s = await api("/v1/settings");
 
@@ -4407,6 +5195,7 @@ async function openSettingsModal() {
     {},
     h("option", { value: "es" }, "Español"),
     h("option", { value: "en" }, "English"),
+    h("option", { value: "pt" }, "Português"),
     h("option", { value: "zh" }, "中文")
   );
   inLang.value = I18N[s.ui_lang] ? s.ui_lang : state.lang;
@@ -4584,6 +5373,7 @@ async function openSettingsModal() {
         h("label", { class: "toggle inline" }, inEmbedEn, "Enable Vector Embedder")
       )
     ),
+    buildAdditionalUpstreamsSection(),
     h(
       "div",
       { class: "settings-section" },
@@ -4709,15 +5499,34 @@ async function openConnectModal() {
   );
   const baseOrigin = gatewayUrl.replace(/\/v1$/, "") || origin || "<origin>";
   const activeKb = currentProject() || "sfoltire";
+  const detectedCtxStr = String(effectiveMaxCtx() || 131072);
+  const claudeSettingsSnippet = JSON.stringify(
+    {
+      env: {
+        ANTHROPIC_BASE_URL: baseOrigin,
+        ANTHROPIC_API_KEY: "",
+        ANTHROPIC_AUTH_TOKEN: "sfoltire-local",
+        ANTHROPIC_MODEL: model,
+        ANTHROPIC_DEFAULT_OPUS_MODEL: model,
+        ANTHROPIC_DEFAULT_SONNET_MODEL: model,
+        ANTHROPIC_DEFAULT_HAIKU_MODEL: model,
+        CLAUDE_CODE_SUBAGENT_MODEL: model,
+        CLAUDE_CODE_MAX_CONTEXT_TOKENS: detectedCtxStr,
+        CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT: "1",
+      },
+    },
+    null,
+    2
+  );
   const httpMcpSnippet = [
-    "# Streamable HTTP MCP (default KB & project-scoped KB)",
-    `MCP_URL=${baseOrigin}/mcp`,
-    `MCP_KB_URL=${baseOrigin}/p/${activeKb}/mcp`,
+    "# 1. Streamable HTTP MCP (Claude Code CLI & project-scoped KB)",
+    `claude mcp add --transport http --scope user sfoltire ${baseOrigin}/mcp`,
+    `# Project-scoped MCP URL: ${baseOrigin}/p/${activeKb}/mcp`,
     "",
-    "# Claude Code / Anthropic Messages translator (/v1/messages)",
-    `ANTHROPIC_BASE_URL=${baseOrigin}`,
+    "# 2. Claude Code local (~/.claude/settings.json — ANTHROPIC_BASE_URL without /v1)",
+    claudeSettingsSnippet,
     "",
-    "# Codex CLI / OpenAI Responses translator (/v1/responses)",
+    "# 3. Codex CLI / OpenAI Responses translator (/v1/responses)",
     `OPENAI_BASE_URL=${baseOrigin}/v1`,
   ].join("\n");
 
@@ -4784,26 +5593,7 @@ async function openConnectModal() {
     },
   ];
 
-  const copyText = async (text, label) => {
-    try {
-      if (navigator.clipboard && window.isSecureContext) {
-        await navigator.clipboard.writeText(text);
-      } else {
-        const area = document.createElement("textarea");
-        area.value = text;
-        area.setAttribute("readonly", "");
-        area.style.position = "fixed";
-        area.style.opacity = "0";
-        document.body.appendChild(area);
-        area.select();
-        document.execCommand("copy");
-        area.remove();
-      }
-      toast(t("connect_copied").replace("{{label}}", label));
-    } catch (err) {
-      toast(t("connect_copy_failed").replace("{{error}}", err.message), true);
-    }
-  };
+  const copyText = copyToClipboard;
 
   const stage = h("div", {});
   const tabBar = h("div", { class: "tab-strip" });
@@ -4859,13 +5649,15 @@ async function openConnectModal() {
         )
       : null,
     inDocker
-      ? h("p", { class: "muted settings-note" }, t("connect_docker_note"))
+      ? h("p", { class: "muted settings-note" }, t("connect_docker_note").replaceAll("{{container}}", containerName))
       : null,
     h(
       "p",
       { class: "muted" },
       inDocker
-        ? t("connect_endpoint_line_docker").replace("{{endpoint}}", endpoint)
+        ? t("connect_endpoint_line_docker")
+            .replace("{{endpoint}}", endpoint)
+            .replaceAll("{{container}}", containerName)
         : t("connect_endpoint_line")
             .replace("{{endpoint}}", endpoint)
             .replace("{{exe}}", exe)
@@ -5131,6 +5923,7 @@ function wire() {
   $$("#sessions-range button").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.sessionsRange = btn.dataset.range || "all";
+      state.sessionsLimit = 0;
       localStorage.setItem("sfoltire.sessionsRange", state.sessionsRange);
       syncSessionsRangeUi();
       refreshSessions().catch(report);

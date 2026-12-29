@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -198,6 +198,10 @@ pub struct UpstreamProfile {
     pub thinking_toggle_mode: Option<ThinkingToggleMode>,
     pub reasoning_effort_map: Option<ReasoningEffortMap>,
     pub default_model: Option<String>,
+    /// When `true`, `resolve_api_key()` never falls back to the implicit
+    /// `SFOLTIRE_UPSTREAM_<ALIAS>_API_KEY` process env var (set when a key is
+    /// explicitly cleared or the upstream's origin changes).
+    pub suppress_default_env: bool,
 }
 
 impl fmt::Debug for UpstreamProfile {
@@ -211,30 +215,37 @@ impl fmt::Debug for UpstreamProfile {
             .field("thinking_toggle_mode", &self.thinking_toggle_mode)
             .field("reasoning_effort_map", &self.reasoning_effort_map)
             .field("default_model", &self.default_model)
+            .field("suppress_default_env", &self.suppress_default_env)
             .finish()
     }
 }
 
 impl UpstreamProfile {
-    /// Resolve the upstream API key in memory: explicit in-memory `api_key`,
-    /// then custom `api_key_env`, then `SFOLTIRE_UPSTREAM_<ALIAS_UPPER>_API_KEY`.
+    /// Resolve the upstream API key in memory: explicit in-memory `api_key`
+    /// (`Some("")` acts as an explicit runtime clear/reset tombstone that
+    /// suppresses boot-time `std::env` fallback), then custom `api_key_env`
+    /// (strictly bound when configured—never falling through to the default
+    /// alias env var if unset), then `SFOLTIRE_UPSTREAM_<ALIAS_UPPER>_API_KEY`
+    /// unless `suppress_default_env` is set.
     pub fn resolve_api_key(&self) -> Option<String> {
         if let Some(ref key) = self.api_key {
             let trimmed = key.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
+            return (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
         if let Some(ref env_name) = self.api_key_env {
             let trimmed_name = env_name.trim();
-            if !trimmed_name.is_empty() && !is_forbidden_api_key_env(trimmed_name) {
-                if let Ok(val) = std::env::var(trimmed_name) {
-                    let trimmed = val.trim();
-                    if !trimmed.is_empty() {
-                        return Some(trimmed.to_string());
-                    }
+            if !trimmed_name.is_empty() {
+                if is_forbidden_api_key_env(trimmed_name) {
+                    return None;
                 }
+                return std::env::var(trimmed_name)
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|s| !s.is_empty());
             }
+        }
+        if self.suppress_default_env {
+            return None;
         }
         let default_env = format!(
             "SFOLTIRE_UPSTREAM_{}_API_KEY",
@@ -387,6 +398,14 @@ pub struct Config {
     /// Named secondary upstreams addressed via `/u/<alias>/v1` or `X-Sfoltire-Upstream`.
     /// Alias `"default"` always resolves to `upstream_url`.
     pub upstreams: BTreeMap<String, UpstreamProfile>,
+    /// Normalized `upstream_alias_env_key` values whose boot-time
+    /// `SFOLTIRE_UPSTREAM_<KEY>_API_KEY` env var has been explicitly cleared or
+    /// invalidated by a cross-origin URL change in this process.
+    pub suppressed_upstream_env_keys: BTreeSet<String>,
+    /// Boot-time origin (`base_url`) recorded per `upstream_alias_env_key` from
+    /// environment variables so omitting and re-adding an alias at a different
+    /// origin cannot silently reuse the original boot-time API key.
+    pub boot_upstream_origins: BTreeMap<String, String>,
     /// Optional dedicated OpenAI-compatible upstream URL (including `/v1`) for
     /// `count_semantic` map micro-batches (`SFOLTIRE_MAP_UPSTREAM`). When unset
     /// or equal to `upstream_url`, `count_semantic` runs strictly sequentially
@@ -490,6 +509,12 @@ pub struct Config {
     /// CSLS hubness penalty weight (`SFOLTIRE_CSLS_LAMBDA`, default `0.70`,
     /// clamped to `0.0..=1.2`; `0.0` disables hubness scaling).
     pub csls_lambda: f64,
+    /// Optional `.env` file path used by `POST`/`DELETE /v1/upstreams` (`None` in
+    /// unit/integration tests unless explicitly pointed at a temp `.env`).
+    pub env_file_path: Option<PathBuf>,
+    /// Automatic session/fold retention window in days (`SFOLTIRE_RETENTION_DAYS`,
+    /// `0` = disabled; `> 0` runs periodic cleanup matching `sfoltire gc --older-than N`).
+    pub retention_days: u64,
 }
 
 impl Default for Config {
@@ -504,6 +529,8 @@ impl Default for Config {
             upstream_url: "http://127.0.0.1:8080/v1".to_string(),
             upstream_max_ctx: None,
             upstreams: BTreeMap::new(),
+            suppressed_upstream_env_keys: BTreeSet::new(),
+            boot_upstream_origins: BTreeMap::new(),
             map_upstream_url: None,
             map_model: None,
             embed_url: "http://127.0.0.1:8082/v1".to_string(),
@@ -553,13 +580,18 @@ impl Default for Config {
             semantic_recall_min_sim: None,
             chunk_target_chars: crate::chunking::DEFAULT_PROSE_CHUNK_TARGET_CHARS,
             csls_lambda: crate::csls::DEFAULT_CSLS_LAMBDA,
+            env_file_path: None,
+            retention_days: 0,
         }
     }
 }
 
 impl Config {
     pub fn from_env() -> Result<Self, GatewayError> {
-        let mut cfg = Self::default();
+        let mut cfg = Self {
+            env_file_path: Some(resolve_default_env_file_path()),
+            ..Self::default()
+        };
 
         if let Ok(v) = std::env::var("SFOLTIRE_BIND") {
             cfg.bind = v
@@ -608,6 +640,11 @@ impl Config {
             let env_pairs: Vec<(String, String)> = std::env::vars().collect();
             let json_raw = std::env::var("SFOLTIRE_UPSTREAMS").ok();
             cfg.upstreams = load_upstreams_from_env_pairs(json_raw.as_deref(), &env_pairs)?;
+            cfg.boot_upstream_origins = cfg
+                .upstreams
+                .values()
+                .map(|p| (upstream_alias_env_key(&p.alias), p.base_url.clone()))
+                .collect();
         }
         if let Ok(v) = std::env::var("SFOLTIRE_MAP_UPSTREAM") {
             let trimmed = v.trim();
@@ -797,6 +834,19 @@ impl Config {
                 }
             }
         }
+        if let Ok(v) = std::env::var("SFOLTIRE_RETENTION_DAYS") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                let digits = trimmed.strip_suffix('d').unwrap_or(trimmed).trim();
+                cfg.retention_days = parse_env::<u64>("SFOLTIRE_RETENTION_DAYS", digits)?;
+            }
+        }
+        if let Ok(v) = std::env::var("SFOLTIRE_UI_LANG") {
+            let l = v.trim().to_ascii_lowercase();
+            if matches!(l.as_str(), "es" | "en" | "pt" | "zh" | "auto") {
+                cfg.ui_lang = l;
+            }
+        }
         if let Ok(v) = std::env::var("SFOLTIRE_LOG") {
             // handled by main via tracing-subscriber; kept for completeness
             let _ = v;
@@ -915,6 +965,28 @@ impl Config {
 /// `http://host:8082/v1` (or accidental `/v1/embeddings` suffixes pasted in UI)
 /// resolve cleanly to `<origin>/v1` (while preserving custom subpaths like
 /// `/api/v1` or `/openai/v1`).
+fn resolve_default_env_file_path() -> PathBuf {
+    if let Some(explicit) = std::env::var_os("SFOLTIRE_ENV_FILE") {
+        let p = PathBuf::from(explicit);
+        if !p.as_os_str().is_empty() {
+            return p;
+        }
+    }
+    let cwd_env = PathBuf::from(".env");
+    if cwd_env.exists() {
+        return cwd_env;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(".env");
+            if sibling.exists() {
+                return sibling;
+            }
+        }
+    }
+    cwd_env
+}
+
 pub fn normalize_v1_base_url(raw: &str) -> String {
     let mut s = raw.trim().trim_end_matches('/').to_string();
     for suffix in ["/chat/completions", "/embeddings", "/models"] {
@@ -1157,6 +1229,7 @@ pub fn load_upstreams_from_env_pairs(
                         .default_model
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty()),
+                    suppress_default_env: false,
                 },
             );
         }
@@ -1201,6 +1274,7 @@ pub fn load_upstreams_from_env_pairs(
                         thinking_toggle_mode: None,
                         reasoning_effort_map: None,
                         default_model: None,
+                        suppress_default_env: false,
                     });
                 entry.base_url = normalize_v1_base_url(trimmed_url);
             }
