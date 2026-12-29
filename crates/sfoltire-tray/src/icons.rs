@@ -188,4 +188,28 @@ mod tests {
         let px = badge_rgba(Health::Amber);
         assert!((0..ICON_SIZE).any(|y| (0..ICON_SIZE).any(|x| pixel(&px, x, y) == LETTER)));
     }
+
+    #[test]
+    fn embedded_windows_ico_has_multi_size_brand_frames() {
+        let ico = include_bytes!("../assets/sfoltire.ico");
+        assert!(ico.len() > 6 + 16 * 5);
+        // ICONDIR: reserved = 0, type = 1 (ICO), count = 5 (16, 32, 48, 64, 256)
+        assert_eq!(&ico[0..6], &[0, 0, 1, 0, 5, 0]);
+        let widths: Vec<u8> = (0..5).map(|i| ico[6 + i * 16]).collect();
+        assert_eq!(widths, vec![16, 32, 48, 64, 0]);
+
+        // Verify the 32x32 DIB frame carries both `#0f1720` (BG) and `#5eead4` (LETTER) in BGRA.
+        let entry32 = 6 + 16;
+        let len32 = u32::from_le_bytes(ico[entry32 + 8..entry32 + 12].try_into().unwrap()) as usize;
+        let off32 =
+            u32::from_le_bytes(ico[entry32 + 12..entry32 + 16].try_into().unwrap()) as usize;
+        let frame32 = &ico[off32..off32 + len32];
+        let bg_bgra = [BG[2], BG[1], BG[0], 255];
+        let letter_bgra = [LETTER[2], LETTER[1], LETTER[0], 255];
+        let xor_pixels = &frame32[40..40 + 32 * 32 * 4];
+        let (pixels, rem) = xor_pixels.as_chunks::<4>();
+        assert!(rem.is_empty());
+        assert!(pixels.contains(&bg_bgra));
+        assert!(pixels.contains(&letter_bgra));
+    }
 }

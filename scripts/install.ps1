@@ -23,12 +23,20 @@
   Run the full native stack (portable PostgreSQL 17 + pgvector + embedder +
   binaries) without opening the menu. Used by the de-elevation helper.
 
+.PARAMETER Auto
+  Run the recommended full native setup automatically without opening the menu.
+
+.PARAMETER Manual
+  Skip the 1-Enter recommended prompt and open the full numbered menu directly.
+
 .PARAMETER NoMain
   Only define the functions; do not touch the console. Used by the tests.
 #>
 [CmdletBinding()]
 param(
     [switch]$NonInteractive,
+    [switch]$Auto,
+    [switch]$Manual,
     [switch]$Native,
     [switch]$Update,
     [switch]$NoMain
@@ -80,27 +88,127 @@ $script:LastAnswerBack = $false
 $VcRedistUrl = 'https://aka.ms/vs/17/release/vc_redist.x64.exe'
 $UninstallUrl = "$RawBase/scripts/uninstall.ps1"
 
-# --- output ----------------------------------------------------------------
+# --- output & visual theme (pure ASCII source for PS 5.1 locale safety) ----
+function Initialize-ConsoleEncoding {
+    try {
+        if (-not [Console]::IsOutputRedirected) {
+            [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+        }
+    } catch {
+        Write-Verbose "could not set Console.OutputEncoding: $_"
+    }
+}
+
+function Test-UnicodeBannerSupported {
+    param(
+        [bool]$HasNoColor = (Test-Path Env:NO_COLOR),
+        [string]$WtSession = $env:WT_SESSION,
+        [string]$TermProgram = $env:TERM_PROGRAM,
+        [bool]$OutputRedirected = $false
+    )
+    if ($HasNoColor) { return $false }
+    if ($OutputRedirected) { return $false }
+    if (-not [string]::IsNullOrWhiteSpace($WtSession)) { return $true }
+    if ($TermProgram -match '^(vscode|WezTerm|Alacritty|WarpTerminal|mintty)$') { return $true }
+    return $false
+}
+
+function Format-Banner {
+    param([bool]$Unicode = $false)
+    if ($Unicode) {
+        $tl = [char]0x256D; $tr = [char]0x256E; $bl = [char]0x2570; $br = [char]0x256F
+        $hz = ([string][char]0x2500) * 3; $vt = [char]0x2502
+        $brMark = [char]0x280F; $dot = [char]0x00B7; $arr = [char]0x2192
+        return @(
+            "  $tl$hz$tr"
+            "  $vt $brMark $vt  sfoltire  $dot  offline context gateway & truth ledger"
+            "  $bl$hz$br  Your AI App $arr sfoltire (:8083) $arr Your Local AI"
+        ) -join "`n"
+    }
+    return @(
+        '  +---+'
+        '  | S |  sfoltire  -  offline context gateway & truth ledger'
+        '  +---+  Your AI App -> sfoltire (:8083) -> Your Local AI'
+    ) -join "`n"
+}
+
+function Format-ReadyBox {
+    param(
+        [string]$Mode = 'Full Native',
+        [string]$WebUiUrl = 'http://127.0.0.1:8083',
+        [string]$UpstreamUrl = 'http://127.0.0.1:8080/v1',
+        [int]$ElapsedSeconds = 0,
+        [bool]$Unicode = $false
+    )
+    $proxyUrl = "$WebUiUrl/v1"
+    $mcpUrl = "$WebUiUrl/mcp"
+    $elapsedTag = if ($ElapsedSeconds -gt 0) { " ($Mode - ${ElapsedSeconds}s)" } else { " ($Mode)" }
+    if ($Unicode) {
+        $tl = [char]0x256D; $tr = [char]0x256E; $bl = [char]0x2570; $br = [char]0x256F
+        $ml = [char]0x251C; $mr = [char]0x2524; $vt = [char]0x2502
+        $bar = ([string][char]0x2500) * 62
+        return @(
+            "  $tl$bar$tr"
+            "  $vt  Ready$elapsedTag"
+            "  $ml$bar$mr"
+            "  $vt  Web UI       : $WebUiUrl"
+            "  $vt  OpenAI Proxy : $proxyUrl"
+            "  $vt                 (paste into OpenCode / Pi / Cherry Studio)"
+            "  $vt  Claude Code  : $WebUiUrl  +  MCP $mcpUrl"
+            "  $vt  Upstream LLM : $UpstreamUrl"
+            "  $bl$bar$br"
+        ) -join "`n"
+    }
+    return @(
+        '  +--------------------------------------------------------------+'
+        "  |  Ready$elapsedTag"
+        '  +--------------------------------------------------------------+'
+        "  |  Web UI       : $WebUiUrl"
+        "  |  OpenAI Proxy : $proxyUrl"
+        '  |                 (paste into OpenCode / Pi / Cherry Studio)'
+        "  |  Claude Code  : $WebUiUrl  +  MCP $mcpUrl"
+        "  |  Upstream LLM : $UpstreamUrl"
+        '  +--------------------------------------------------------------+'
+    ) -join "`n"
+}
+
 function Write-Step {
     param([string]$Text)
     Write-Host ""
-    Write-Host "== $Text ==" -ForegroundColor Cyan
+    if (Test-Path Env:NO_COLOR) {
+        Write-Host "== $Text =="
+    } else {
+        Write-Host "== $Text ==" -ForegroundColor Cyan
+    }
+}
+function Write-StepNumber {
+    param([int]$Current, [int]$Total, [string]$Text)
+    Write-Host ""
+    if (Test-Path Env:NO_COLOR) {
+        Write-Host "[$Current/$Total] $Text"
+    } else {
+        Write-Host "[$Current/$Total] $Text" -ForegroundColor Cyan
+    }
 }
 function Write-Ok {
     param([string]$Text)
-    Write-Host "  [ok] $Text" -ForegroundColor Green
+    if (Test-Path Env:NO_COLOR) { Write-Host "  [ok] $Text" }
+    else { Write-Host "  [ok] $Text" -ForegroundColor Green }
 }
 function Write-Warn {
     param([string]$Text)
-    Write-Host "  [!!] $Text" -ForegroundColor Yellow
+    if (Test-Path Env:NO_COLOR) { Write-Host "  [!!] $Text" }
+    else { Write-Host "  [!!] $Text" -ForegroundColor Yellow }
 }
 function Write-Info {
     param([string]$Text)
-    Write-Host "  --  $Text" -ForegroundColor DarkGray
+    if (Test-Path Env:NO_COLOR) { Write-Host "  --  $Text" }
+    else { Write-Host "  --  $Text" -ForegroundColor DarkGray }
 }
 function Write-Fail {
     param([string]$Text)
-    Write-Host "error: $Text" -ForegroundColor Red
+    if (Test-Path Env:NO_COLOR) { Write-Host "error: $Text" }
+    else { Write-Host "error: $Text" -ForegroundColor Red }
 }
 
 function Test-InteractiveHost {
@@ -437,7 +545,8 @@ function Get-LlmPort {
 
 function Get-Harness {
     $found = @()
-    $homeDir = $env:USERPROFILE
+    $homeDir = if ($env:USERPROFILE) { $env:USERPROFILE } elseif ($env:HOME) { $env:HOME } else { $env:LOCALAPPDATA }
+    if (-not $homeDir) { return $found }
     if ((Test-Path (Join-Path $homeDir '.config\opencode\opencode.json')) -or
         (Test-Path (Join-Path $homeDir '.config\opencode\opencode.jsonc')) -or
         ($env:LOCALAPPDATA -and (Test-Path (Join-Path $env:LOCALAPPDATA 'opencode'))) -or
@@ -473,44 +582,141 @@ $Windows = Get-WindowsInfo
 $IsLtsc = $Windows.IsLtsc
 $NeedsWsl2Helper = $Windows.NeedsWsl2Helper
 
+function Test-DiskSpaceStatus {
+    param(
+        [long]$FreeMb,
+        [long]$RequiredMb = 2048
+    )
+    if ($FreeMb -lt 0) { return 'unknown' }
+    if ($FreeMb -lt $RequiredMb) { return 'low' }
+    return 'ok'
+}
+
+function Test-RamStatus {
+    param(
+        [long]$RamMb,
+        [long]$AdvisoryMb = 8192
+    )
+    if ($RamMb -le 0) { return 'unknown' }
+    if ($RamMb -lt $AdvisoryMb) { return 'low' }
+    return 'ok'
+}
+
+function Format-GbFromMb {
+    param([long]$Mb)
+    if ($Mb -le 0) { return 'n/a' }
+    return ('{0:N1} GB' -f ($Mb / 1024.0))
+}
+
+function Get-SystemRamMb {
+    try {
+        if (Get-Command 'Get-CimInstance' -ErrorAction SilentlyContinue) {
+            $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
+            if ($cs -and $cs.TotalPhysicalMemory) {
+                return [long][math]::Round([double]$cs.TotalPhysicalMemory / 1MB)
+            }
+        }
+    } catch {
+        Write-Verbose "Get-CimInstance RAM probe unavailable: $_"
+    }
+    return [long]0
+}
+
+function Get-FreeDiskMb {
+    param([string]$TargetPath = $InstallDir)
+    try {
+        $qualifier = Split-Path -Qualifier $TargetPath -ErrorAction Stop
+        if ($qualifier) {
+            $driveName = $qualifier.TrimEnd(':', '\')
+            $drive = Get-PSDrive -Name $driveName -ErrorAction Stop
+            if ($null -ne $drive.Free) {
+                return [long][math]::Floor([double]$drive.Free / 1MB)
+            }
+        }
+    } catch {
+        Write-Verbose "Get-PSDrive probe unavailable: $_"
+    }
+    return [long]-1
+}
+
+function Resolve-InstallMode {
+    param(
+        [bool]$AutoFlag = $false,
+        [bool]$ManualFlag = $false,
+        [bool]$UpdateFlag = $false,
+        [bool]$NativeFlag = $false,
+        [string]$EnvMode = $env:SFOLTIRE_INSTALL_MODE
+    )
+    if ($UpdateFlag) { return 'update' }
+    if ($NativeFlag) { return 'native' }
+    if ($AutoFlag) { return 'auto' }
+    if ($ManualFlag) { return 'manual' }
+    if (-not [string]::IsNullOrWhiteSpace($EnvMode)) {
+        $norm = $EnvMode.Trim().ToLowerInvariant()
+        if ($norm -in @('auto', 'manual', 'update', 'native')) { return $norm }
+    }
+    return 'prompt'
+}
+
+function Format-PreflightCard {
+    param(
+        [string]$OsArch,
+        [string]$RamDisk,
+        [string]$DockerPg,
+        [string]$LlmHarnesses
+    )
+    $row1 = ('  {0,-16} {1,-36} {2,-16} {3}' -f 'OS / ARCH', $OsArch, 'RAM / DISK FREE', $RamDisk)
+    $row2 = ('  {0,-16} {1,-36} {2,-16} {3}' -f 'DOCKER / PG17', $DockerPg, 'LLM / HARNESSES', $LlmHarnesses)
+    return ($row1 + "`n" + $row2)
+}
+
+$script:PreflightFreeDiskMb = [long]-1
+$script:PreflightDiskState = 'unknown'
+$script:PreflightRamMb = [long]0
+$script:PreflightRamState = 'unknown'
+
 function Show-Header {
-    Write-Host 'sfoltire installer'
+    Initialize-ConsoleEncoding
+    $redirected = $false
+    try { $redirected = [Console]::IsOutputRedirected } catch { $redirected = $false }
+    $unicode = Test-UnicodeBannerSupported -OutputRedirected $redirected
+    Write-Host ''
+    if (Test-Path Env:NO_COLOR) {
+        Write-Host (Format-Banner -Unicode $unicode)
+    } else {
+        Write-Host (Format-Banner -Unicode $unicode) -ForegroundColor Cyan
+    }
+
     $name = $Windows.ProductName
     if ($Windows.DisplayVersion -and -not $name.Contains($Windows.DisplayVersion)) {
         $name = "$name $($Windows.DisplayVersion)"
     }
-    $tag = ''
-    if ($IsLtsc) { $tag = ' [Windows 10/11 LTSC]' }
-    Write-Host "  windows: $name build $($Windows.Build)$tag"
+    $archLabel = if ([Environment]::Is64BitOperatingSystem) { 'x64' } else { 'x86' }
+    $ltscTag = if ($IsLtsc) { ' LTSC' } else { '' }
+    $osCell = "$name ($($Windows.Build)$ltscTag) / $archLabel"
+
+    $script:PreflightRamMb = Get-SystemRamMb
+    $script:PreflightFreeDiskMb = Get-FreeDiskMb -TargetPath $InstallDir
+    $script:PreflightDiskState = Test-DiskSpaceStatus -FreeMb $script:PreflightFreeDiskMb -RequiredMb 2048
+    $script:PreflightRamState = Test-RamStatus -RamMb $script:PreflightRamMb -AdvisoryMb 8192
+    $ramDiskCell = ("{0} RAM / {1} free" -f (Format-GbFromMb -Mb $script:PreflightRamMb), (Format-GbFromMb -Mb $script:PreflightFreeDiskMb))
+
+    $dockerPart = 'Docker none'
     if (Test-Command 'docker') {
-        $previous = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        try {
-            $dockerVersion = (& docker --version 2>$null | Select-Object -First 1)
-        } finally {
-            $ErrorActionPreference = $previous
-        }
-        Write-Ok "docker: $dockerVersion"
-        if (Test-DockerDaemon) {
-            Write-Ok 'docker daemon: responding'
-        } else {
-            Write-Warn 'docker daemon: not responding (start Docker Desktop or the engine)'
-        }
-    } else {
-        Write-Info 'docker: not found'
+        if (Test-DockerDaemon) { $dockerPart = 'Docker up' }
+        else { $dockerPart = 'Docker stopped' }
     }
-    if (Test-Command 'wsl') { Write-Ok 'wsl: available' } else { Write-Info 'wsl: not found' }
-    $pg = @()
+    $pgPorts = @()
     foreach ($port in @(5432, 5433)) {
-        if (Test-Port -Port $port) { $pg += ":$port" }
+        if (Test-Port -Port $port) { $pgPorts += ":$port" }
     }
-    if ($pg.Count -gt 0) { Write-Info ("postgres: listening on " + ($pg -join ' ')) }
-    else { Write-Info 'postgres: not listening on :5432/:5433' }
-    if (Test-Port -Port 8082) { Write-Ok 'embedder: listening on :8082' }
-    else { Write-Info 'embedder: not listening on :8082' }
-    Write-Info 'native stack: portable PostgreSQL 17 available (menu [1], no Docker/admin)'
-    $llm = Get-LlmPort
-    if ($llm.Count -gt 0) {
+    $pgPart = if ($pgPorts.Count -gt 0) { 'PG ' + ($pgPorts -join ' ') }
+    elseif (Test-PgDataInitialized -PgDataPath $PgDataDir) { 'portable PG17 ready' }
+    else { 'portable PG17 bundled' }
+    $dockerPgCell = "$dockerPart | $pgPart"
+
+    $llm = @(Get-LlmPort)
+    $llmPart = if ($llm.Count -gt 0) {
         $names = @()
         foreach ($port in $llm) {
             $label = switch ($port) {
@@ -520,15 +726,27 @@ function Show-Header {
                 5000 { 'TabbyAPI' }
                 default { 'LLM' }
             }
-            $names += "$label :$port"
+            $names += "$label`:$port"
         }
-        Write-Info ("local LLM: " + ($names -join ', '))
+        $names -join ', '
     } else {
-        Write-Info 'local LLM: none of :8080 :1234 :11434 :5000'
+        'LLM none'
     }
-    $harnesses = Get-Harness
-    if ($harnesses.Count -gt 0) { Write-Info ("harnesses: " + ($harnesses -join ' ')) }
-    else { Write-Info 'harnesses: none detected' }
+    $harnesses = @(Get-Harness)
+    $harnessPart = if ($harnesses.Count -gt 0) { $harnesses -join ' ' } else { 'no harness' }
+    $llmHarnessCell = "$llmPart | $harnessPart"
+
+    Write-Host ''
+    Write-Host (Format-PreflightCard -OsArch $osCell -RamDisk $ramDiskCell -DockerPg $dockerPgCell -LlmHarnesses $llmHarnessCell)
+    if (Test-Port -Port 8082) {
+        Write-Info 'embedder already listening on :8082'
+    }
+    if ($script:PreflightDiskState -eq 'low') {
+        Write-Warn ("low disk space: {0} free (< 2.0 GB recommended for portable PostgreSQL 17 + embedder weights)" -f (Format-GbFromMb -Mb $script:PreflightFreeDiskMb))
+    }
+    if ($script:PreflightRamState -eq 'low') {
+        Write-Info ("advisory: {0} total RAM detected (< 8.0 GB; prefer Q4_K_M embedder or /u/<alias>/v1 upstream)" -f (Format-GbFromMb -Mb $script:PreflightRamMb))
+    }
 }
 
 # --- shared steps ----------------------------------------------------------
@@ -1255,15 +1473,30 @@ function Stop-RunningInstalledBinaries {
     return $true
 }
 
+# Decide whether Option [3] (`Install-Binary`) should run `sfoltire init`,
+# skip it cleanly (preserving an existing `.env` during upgrades), or go back.
+function Resolve-BinaryInitDecision {
+    param(
+        [bool]$EnvExists,
+        [string]$ConfirmAnswer = 'n'
+    )
+    if (-not $EnvExists) { return 'run_init' }
+    if ($ConfirmAnswer -match '^(b|back)$') { return 'back' }
+    if ($ConfirmAnswer -match '^(y|yes)$') { return 'run_init' }
+    return 'skip_init'
+}
+
 # --- native binary + tray ----------------------------------------------
 function Install-Binary {
-    Write-Step 'Native binary + system tray'
+    Write-StepNumber -Current 1 -Total 4 -Text 'Download & verify native binary + system tray'
+    $flowStarted = Get-Date
     $tag = Get-LatestTag
     if (-not $tag) { throw 'GitHub returned no release tag' }
     Write-Ok "latest release: $tag"
     $asset = 'sfoltire-windows-x86_64.zip'
     $tmp = Join-Path $env:TEMP ("sfoltire-" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+    $trayWasRunning = Test-InstalledProcessRunning -Name 'sfoltire-tray' -ExePath $TrayExe
     try {
         $base = "https://github.com/$Repo/releases/download/$tag"
         $asset = 'sfoltire-windows-x86_64.zip'
@@ -1293,12 +1526,44 @@ function Install-Binary {
     Write-Ok "installed $InstallDir"
     Add-UserPath -Dir $InstallDir
     Install-Shortcuts
+
+    Write-StepNumber -Current 2 -Total 4 -Text 'Configuration (.env) & database check'
     Write-Info 'note: option [3] expects an existing local or LAN Postgres; option [1] upgrades an existing Full Native install and keeps pgdata'
-    if (-not (Invoke-Init)) {
-        Write-Warn 'init was canceled or did not finish; returning to the menu'
-        return
+    $envPath = Join-Path $InstallDir '.env'
+    $envExists = [System.IO.File]::Exists($envPath)
+    $confirmInit = 'n'
+    if ($envExists) {
+        $confirmInit = Read-Confirm -Prompt "Re-run sfoltire init wizard? (existing $envPath found)" -Default 'n'
+    }
+    $initDecision = Resolve-BinaryInitDecision -EnvExists $envExists -ConfirmAnswer $confirmInit
+    if ($initDecision -eq 'back') { return }
+    if ($initDecision -eq 'run_init') {
+        if (-not (Invoke-Init)) {
+            Write-Warn 'init was canceled or did not finish; returning to the menu'
+            return
+        }
+    } else {
+        Write-Ok "keeping existing $envPath (skipped sfoltire init)"
+        if (Test-DatabaseReady) {
+            Write-Info 'running: sfoltire migrate'
+            $migCode = Invoke-NativeNoPipe -FilePath $GatewayExe -Arguments @('migrate')
+            if ($migCode -eq 0) { Write-Ok 'sfoltire migrate finished' }
+        }
+        if ($trayWasRunning) {
+            Start-Tray | Out-Null
+            $elapsedSec = [int]((Get-Date) - $flowStarted).TotalSeconds
+            $redirected = $false
+            try { $redirected = [Console]::IsOutputRedirected } catch { $redirected = $false }
+            $unicode = Test-UnicodeBannerSupported -OutputRedirected $redirected
+            $upNow = Get-EnvValue -Path $envPath -Key 'SFOLTIRE_UPSTREAM'
+            if (-not $upNow) { $upNow = 'configured in .env' }
+            Write-Host ''
+            Write-Host (Format-ReadyBox -Mode 'Native Upgrade' -WebUiUrl $WebUi -UpstreamUrl $upNow -ElapsedSeconds $elapsedSec -Unicode $unicode)
+            return
+        }
     }
 
+    Write-StepNumber -Current 3 -Total 4 -Text 'Coding harnesses & local embedder'
     $step = 0
     while ($true) {
         if ($step -eq 0) {
@@ -1324,6 +1589,7 @@ function Install-Binary {
             continue
         }
 
+        Write-StepNumber -Current 4 -Total 4 -Text 'Launch system tray & Web UI'
         $dbReady = Test-DatabaseReady
         if (-not $dbReady) {
             Write-Warn 'PostgreSQL is not reachable with the current DATABASE_URL'
@@ -1346,11 +1612,20 @@ function Install-Binary {
             continue
         }
 
-        $answer = Read-Confirm 'start the tray and open the Web UI?'
+        $defaultStart = if ($trayWasRunning) { 'y' } else { 'n' }
+        $answer = Read-Confirm -Prompt 'start the tray and open the Web UI?' -Default $defaultStart
         if ($answer -match '^(b|back)$') { $step = 1; continue }
         if ($answer -match '^(y|yes)$') {
             Start-Tray | Out-Null
             Open-WebUi
+            $elapsedSec = [int]((Get-Date) - $flowStarted).TotalSeconds
+            $redirected = $false
+            try { $redirected = [Console]::IsOutputRedirected } catch { $redirected = $false }
+            $unicode = Test-UnicodeBannerSupported -OutputRedirected $redirected
+            $upNow = Get-EnvValue -Path $envPath -Key 'SFOLTIRE_UPSTREAM'
+            if (-not $upNow) { $upNow = 'configured in .env' }
+            Write-Host ''
+            Write-Host (Format-ReadyBox -Mode 'Native Binary + Tray' -WebUiUrl $WebUi -UpstreamUrl $upNow -ElapsedSeconds $elapsedSec -Unicode $unicode)
         }
         return
     }
@@ -1569,6 +1844,15 @@ function Select-LlamaCppAsset {
     return $asset
 }
 
+function Get-AssetSha256Digest {
+    param($Asset)
+    if ($null -eq $Asset) { return $null }
+    if ($Asset.PSObject.Properties['digest'] -and $Asset.digest -match '^sha256:([0-9a-fA-F]{64})$') {
+        return $Matches[1].ToLowerInvariant()
+    }
+    return $null
+}
+
 function Install-LlamaCppZip {
     # No winget (LTSC / debloated image): fetch the official Windows x64 CPU
     # build straight from ggml-org/llama.cpp and keep it under <install>\llama.
@@ -1591,10 +1875,7 @@ function Install-LlamaCppZip {
             }
         }
         if (-not $asset) { throw 'no recent llama.cpp release has a Windows x64 CPU zip asset' }
-        $expectedSha = $null
-        if ($asset.PSObject.Properties['digest'] -and $asset.digest -match '^sha256:([0-9a-fA-F]{64})$') {
-            $expectedSha = $Matches[1].ToLowerInvariant()
-        }
+        $expectedSha = Get-AssetSha256Digest -Asset $asset
         $companionAsset = $null
         if (-not $expectedSha -and $matchedRelease -and $matchedRelease.assets) {
             $companionAsset = @($matchedRelease.assets) | Where-Object {
@@ -1602,6 +1883,7 @@ function Install-LlamaCppZip {
             } | Select-Object -First 1
         }
         if (-not $expectedSha -and -not $companionAsset) {
+            Write-Warn "GitHub Releases API omitted a sha256 digest and checksum asset for $($asset.name)"
             throw "no verifiable SHA-256 digest or checksum asset for $($asset.name)"
         }
         $zip = Join-Path $env:TEMP $asset.name
@@ -2042,6 +2324,8 @@ function Ensure-VcRuntime {
 # and pg_ctl pass PostgreSQL's own elevation refusal. The bootstrap script
 # lives in TEMP and is always deleted afterwards.
 function Invoke-DeElevatedNative {
+    param([switch]$AutoFlow)
+    $modeArg = if ($AutoFlow) { '-Auto' } else { '-Native' }
     $scriptPath = $null
     if ($PSScriptRoot) {
         $candidate = Join-Path $PSScriptRoot 'install.ps1'
@@ -2054,7 +2338,7 @@ function Invoke-DeElevatedNative {
             $content = @(
                 "`$ErrorActionPreference = 'Stop'"
                 'try {'
-                "    & '$escaped' -Native"
+                "    & '$escaped' $modeArg"
                 '    exit 0'
                 '} catch {'
                 '    Write-Host "native install failed: $_"'
@@ -2067,7 +2351,7 @@ function Invoke-DeElevatedNative {
                 "`$tmp = Join-Path `$env:TEMP ('sfoltire-install-' + [guid]::NewGuid().ToString('N') + '.ps1')"
                 "Invoke-WebRequest -Uri '$RawBase/scripts/install.ps1' -OutFile `$tmp -UseBasicParsing"
                 'try {'
-                '    & $tmp -Native'
+                "    & `$tmp $modeArg"
                 '    exit 0'
                 '} catch {'
                 '    Write-Host "native install failed: $_"'
@@ -2330,21 +2614,24 @@ function Invoke-UninstallChoice {
 }
 
 function Install-NativeStack {
+    param([switch]$AutoFlow)
+    $flowStarted = Get-Date
     Write-Step 'Full native install (portable PostgreSQL 17, no Docker, no admin)'
     if (-not [Environment]::Is64BitOperatingSystem) {
         Write-Fail 'the portable stack needs 64-bit Windows'
         return
     }
-    try {
-        $qualifier = Split-Path -Qualifier $InstallDir
-        $driveName = $qualifier.TrimEnd(':', '\')
-        $drive = Get-PSDrive -Name $driveName -ErrorAction Stop
-        if (($null -ne $drive.Free) -and ($drive.Free -lt 3GB)) {
-            Write-Fail "less than 3 GB free on $driveName`:; free disk space and re-run"
+    $freeMb = Get-FreeDiskMb -TargetPath $InstallDir
+    $diskStatus = Test-DiskSpaceStatus -FreeMb $freeMb -RequiredMb 2048
+    if ($diskStatus -eq 'low') {
+        Write-Warn ("less than 2.0 GB free disk space detected ({0} free)" -f (Format-GbFromMb -Mb $freeMb))
+        if (Test-InteractiveHost) {
+            $diskAns = Read-Confirm -Prompt 'free disk space is below 2.0 GB; continue anyway?' -Default 'n'
+            if ($diskAns -notmatch '^(y|yes)$') { return }
+        } else {
+            Write-Fail 'insufficient disk space (< 2.0 GB free); free disk space and re-run'
             return
         }
-    } catch {
-        Write-Info 'could not check free disk space; continuing'
     }
     if (-not (Ensure-VcRuntime)) { return }
     if (Test-IsAdmin) {
@@ -2352,23 +2639,29 @@ function Install-NativeStack {
         Write-Host '  1) continue through a de-elevated token (runas /trustlevel, no credentials)'
         Write-Host '  2) abort and re-run from a normal (non-Administrator) PowerShell'
         Write-Host '  b) back'
-        $choice = Read-Choice -Prompt 'choose [1-2, b]' -Default '2'
+        $defaultAdminChoice = if ($AutoFlow) { '1' } else { '2' }
+        $choice = Read-Choice -Prompt 'choose [1-2, b]' -Default $defaultAdminChoice
         if ($choice -match '^(b|back)$') { return }
         $decision = Resolve-AdminDecision -IsAdmin $true -Choice $choice
         if ($decision -eq 'de-elevate') {
-            Invoke-DeElevatedNative | Out-Null
+            Invoke-DeElevatedNative -AutoFlow:$AutoFlow | Out-Null
             return
         }
         Write-Info 'aborted: open a normal PowerShell (not Administrator) and run the installer again'
         return
     }
 
-    # Step A - release binaries + pgvector asset (SHA-256 verified first).
-    Write-Step 'Step A: sfoltire binaries + pgvector'
+    if ((Test-Port -Port $PgPort) -and (-not (Test-PgDataInitialized -PgDataPath $PgDataDir)) -and (Test-InteractiveHost)) {
+        $pgAns = Read-Confirm -Prompt "port 127.0.0.1:$PgPort is already in use by another PostgreSQL server; continue anyway?" -Default 'n'
+        if ($pgAns -notmatch '^(y|yes)$') { return }
+    }
+
+    # Step 1/4 - release binaries + pgvector asset (SHA-256 verified first).
+    Write-StepNumber -Current 1 -Total 4 -Text 'sfoltire binaries + precompiled pgvector'
     Install-ReleaseBinaries
 
-    # Step B - portable PostgreSQL 17 (pinned EDB zip, SHA-256 verified).
-    Write-Step 'Step B: portable PostgreSQL 17'
+    # Step 2/4 - portable PostgreSQL 17 (pinned EDB zip, SHA-256 verified).
+    Write-StepNumber -Current 2 -Total 4 -Text 'Portable PostgreSQL 17 cluster & extensions'
     $cacheDir = Join-Path $DataDir 'cache'
     New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
     $cacheFile = Join-Path $cacheDir $PgZipName
@@ -2392,6 +2685,16 @@ function Install-NativeStack {
     Write-Ok "pgvector layout OK under $PgRoot"
 
     $envPath = Join-Path $InstallDir '.env'
+    $envExistedBefore = [System.IO.File]::Exists($envPath)
+    if (-not $envExistedBefore) {
+        $examplePath = Join-Path $InstallDir '.env.example'
+        if (Test-Path $examplePath) {
+            Copy-Item -Path $examplePath -Destination $envPath -Force
+            Write-Info "created $envPath from .env.example"
+        } else {
+            New-Item -ItemType File -Path $envPath -Force | Out-Null
+        }
+    }
     $pgPassword = $null
     $freshCluster = $false
     if (-not (Test-PgDataInitialized -PgDataPath $PgDataDir)) {
@@ -2450,19 +2753,56 @@ function Install-NativeStack {
         Ensure-PgDatabaseAndExtensions -ExistingUrl $existingUrl
     }
 
-    # Step C - optional local embedder (tray-managed llama-server).
-    Write-Step 'Step C: local embedder (optional)'
-    $answer = Read-Confirm 'set up a local embedder (llama-server on :8082) now?' -Default 'y'
-    if ($answer -match '^(b|back)$') {
+    # Step 3/4 - optional local embedder (tray-managed llama-server).
+    Write-StepNumber -Current 3 -Total 4 -Text 'Local embedder (optional)'
+    $embedAnswer = 'n'
+    if (Test-Port -Port 8082) {
+        Write-Ok 'embedder already listening on :8082'
+    } elseif ($AutoFlow -and (-not (Test-InteractiveHost))) {
+        Write-Info 'non-interactive auto install: skipping interactive embedder picker (configure later via install.ps1 -Manual -> [4])'
+    } elseif ($AutoFlow) {
+        $llamaReady = Get-LlamaServer
+        if ($llamaReady -and (-not (Test-Path (Join-Path $InstallDir 'embedder.json')))) {
+            Write-Info 'auto-selecting recommended embedder microsoft/harrier-oss-v1-0.6b (Q8_0, 1024d)'
+            Write-EmbedderLauncher -Directory $InstallDir -LlamaExe $llamaReady -Repo 'SuperPauly/harrier-oss-v1-0.6b-gguf' -Quant 'Q8_0' -Pooling 'last' -Label 'harrier-oss-v1-0.6b' | Out-Null
+            $modelPath = Get-EmbedderModelFile -Repo 'SuperPauly/harrier-oss-v1-0.6b-gguf' -Quant 'Q8_0' -ModelsDir (Join-Path $DataDir 'models')
+            if ($modelPath) {
+                Write-EmbedderJson -Path (Join-Path $InstallDir 'embedder.json') -Command $llamaReady -ModelPath $modelPath -Pooling 'last'
+            }
+            Set-EmbedderEnv -Path $envPath -Url 'http://127.0.0.1:8082'
+        } elseif (-not (Test-Path (Join-Path $InstallDir 'embedder.json'))) {
+            $embedAnswer = Read-Confirm 'set up a local embedder (Harrier-0.6B on :8082 via llama-server) now?' -Default 'y'
+        } else {
+            Write-Ok 'keeping existing tray-managed embedder.json'
+        }
+    } else {
+        $embedAnswer = Read-Confirm 'set up a local embedder (llama-server on :8082) now?' -Default 'y'
+    }
+    if ($embedAnswer -match '^(b|back)$') {
         Write-Info 'skipping the embedder step'
-    } elseif ($answer -match '^(y|yes)$') {
+    } elseif ($embedAnswer -match '^(y|yes)$') {
         $llama = Get-LlamaServer
         if (-not $llama) {
-            $installed = Install-LlamaCpp
-            if ($installed) { $llama = Get-LlamaServer }
+            if ($AutoFlow -and (-not (Test-Command 'winget'))) {
+                $null = Install-LlamaCppZip
+            } else {
+                $installed = Install-LlamaCpp
+                if (-not $installed -and $AutoFlow) { $null = Install-LlamaCppZip }
+            }
+            $llama = Get-LlamaServer
         }
         if ($llama) {
-            $model = Select-EmbeddingModel
+            $model = if ($AutoFlow) {
+                [pscustomobject]@{
+                    Label = 'harrier-oss-v1-0.6b'
+                    Repo = 'SuperPauly/harrier-oss-v1-0.6b-gguf'
+                    Quant = 'Q8_0'
+                    Pooling = 'last'
+                    Url = 'https://huggingface.co/microsoft/harrier-oss-v1-0.6b'
+                }
+            } else {
+                Select-EmbeddingModel
+            }
             if ($null -ne $model) {
                 Write-EmbedderLauncher -Directory $InstallDir -LlamaExe $llama -Repo $model.Repo -Quant $model.Quant -Pooling $model.Pooling -Label $model.Label | Out-Null
                 $modelPath = Get-EmbedderModelFile -Repo $model.Repo -Quant $model.Quant -ModelsDir (Join-Path $DataDir 'models')
@@ -2476,7 +2816,7 @@ function Install-NativeStack {
         } else {
             Write-Warn 'llama-server not available; skipping the embedder (set SFOLTIRE_EMBED_URL later)'
         }
-    } else {
+    } elseif (-not $AutoFlow -and (-not (Test-Port -Port 8082))) {
         $staleJson = Join-Path $InstallDir 'embedder.json'
         if (Test-Path $staleJson) {
             Remove-Item -Path $staleJson -Force -ErrorAction SilentlyContinue
@@ -2484,16 +2824,10 @@ function Install-NativeStack {
         }
     }
 
-    # Step D - .env + migrate + shortcuts + tray + health + harnesses.
-    Write-Step 'Step D: configuration, migrate, shortcuts, launch'
+    # Step 4/4 - .env + migrate + shortcuts + tray + health + harnesses.
+    Write-StepNumber -Current 4 -Total 4 -Text 'Configuration, migrate, shortcuts & launch'
     if (-not (Test-Path $envPath)) {
-        $examplePath = Join-Path $InstallDir '.env.example'
-        if (Test-Path $examplePath) {
-            Copy-Item -Path $examplePath -Destination $envPath -Force
-            Write-Info "created $envPath from .env.example"
-        } else {
-            New-Item -ItemType File -Path $envPath -Force | Out-Null
-        }
+        New-Item -ItemType File -Path $envPath -Force | Out-Null
     }
     if ($freshCluster) {
         $dbUrl = Get-DatabaseUrl -User $PgUser -Password $pgPassword -Port $PgPort -Database $PgDatabase
@@ -2507,12 +2841,27 @@ function Install-NativeStack {
     }
     $llmPorts = @(Get-LlmPort)
     $localLlmPort = if ($llmPorts.Count -gt 0) { $llmPorts[0] } else { 8080 }
+    if (($llmPorts.Count -gt 1) -and (Test-InteractiveHost)) {
+        $pickedPort = Read-Choice -Prompt ("multiple local LLM ports detected (" + ($llmPorts -join ', ') + ") - pick primary port [$localLlmPort]") -Default "$localLlmPort"
+        $parsedPort = 0
+        if ([int]::TryParse($pickedPort, [ref]$parsedPort) -and $parsedPort -gt 0) {
+            $localLlmPort = $parsedPort
+        }
+    }
     $upstreamNow = Get-EnvValue -Path $envPath -Key 'SFOLTIRE_UPSTREAM'
-    if ((-not $upstreamNow) -or ($upstreamNow -match 'host\.docker\.internal')) {
+    if ($envExistedBefore -and $upstreamNow -and ($upstreamNow -notmatch 'host\.docker\.internal') -and $AutoFlow -and (Test-InteractiveHost)) {
+        $upPick = Read-Choice -Prompt "existing .env found: keep SFOLTIRE_UPSTREAM [$upstreamNow] (Enter = keep, or paste new URL)" -Default $upstreamNow
+        if ($upPick -and ($upPick -ne $upstreamNow) -and ($upPick -notmatch '^(b|back)$')) {
+            Set-EnvValue -Path $envPath -Key 'SFOLTIRE_UPSTREAM' -Value $upPick | Out-Null
+            $upstreamNow = $upPick
+            Write-Ok "SFOLTIRE_UPSTREAM=$upPick"
+        }
+    } elseif ((-not $upstreamNow) -or ($upstreamNow -match 'host\.docker\.internal')) {
         # Native install: the gateway and the LLM share this machine, so a
         # Docker-only hostname would never resolve. Keep any explicit LAN URL.
-        Set-EnvValue -Path $envPath -Key 'SFOLTIRE_UPSTREAM' -Value "http://127.0.0.1:$localLlmPort/v1" | Out-Null
-        Write-Ok "SFOLTIRE_UPSTREAM=http://127.0.0.1:$localLlmPort/v1"
+        $upstreamNow = "http://127.0.0.1:$localLlmPort/v1"
+        Set-EnvValue -Path $envPath -Key 'SFOLTIRE_UPSTREAM' -Value $upstreamNow | Out-Null
+        Write-Ok "SFOLTIRE_UPSTREAM=$upstreamNow"
     }
     # 0 = auto-detect: the gateway probes the upstream context window at boot
     # instead of trusting a hardcoded ceiling. Only written when absent, so an
@@ -2590,6 +2939,14 @@ function Install-NativeStack {
         Open-WebUi
     }
     $pgPassword = $null
+    $elapsedSec = [int]((Get-Date) - $flowStarted).TotalSeconds
+    $redirected = $false
+    try { $redirected = [Console]::IsOutputRedirected } catch { $redirected = $false }
+    $unicode = Test-UnicodeBannerSupported -OutputRedirected $redirected
+    $finalUpstream = Get-EnvValue -Path $envPath -Key 'SFOLTIRE_UPSTREAM'
+    if (-not $finalUpstream) { $finalUpstream = "http://127.0.0.1:$localLlmPort/v1" }
+    Write-Host ''
+    Write-Host (Format-ReadyBox -Mode 'Full Native' -WebUiUrl $WebUi -UpstreamUrl $finalUpstream -ElapsedSeconds $elapsedSec -Unicode $unicode)
     Write-Host ''
     Write-Host (Format-NativeSummary -InstallDirPath $InstallDir -PgDataPath $PgDataDir -Port $PgPort -WebUiUrl $WebUi)
 }
@@ -2750,17 +3107,58 @@ function Show-Menu {
 if ($NoMain -or $env:SFOLTIRE_NO_MAIN -eq '1') {
     return
 }
-if ($Update) {
+$installMode = Resolve-InstallMode -AutoFlag $Auto -ManualFlag $Manual -UpdateFlag $Update -NativeFlag $Native
+if ($installMode -eq 'update') {
+    Initialize-ConsoleEncoding
     Update-Sfoltire
     return
 }
-if ($Native) {
+if ($installMode -eq 'native') {
+    Initialize-ConsoleEncoding
     Install-NativeStack
     return
 }
 Show-Header
-if (-not (Test-InteractiveHost)) {
-    Write-Info 'non-interactive input: nothing to ask. Re-run in a console for the menu.'
+if ($installMode -eq 'auto') {
+    Install-NativeStack -AutoFlow
     return
+}
+if (-not (Test-InteractiveHost)) {
+    Write-Info 'non-interactive input: pass -Auto for automatic install, -Update to upgrade, or run in a console for the menu.'
+    return
+}
+if ($installMode -eq 'prompt') {
+    Write-Host ''
+    if (Test-Path Env:NO_COLOR) {
+        Write-Host '  Recommended for this system:'
+        Write-Host '    -> Full Native Install (portable PostgreSQL 17 + pgvector + tray, no Docker, no Admin)'
+    } else {
+        Write-Host '  Recommended for this system:' -ForegroundColor White
+        Write-Host '    -> Full Native Install (portable PostgreSQL 17 + pgvector + tray, no Docker, no Admin)' -ForegroundColor Cyan
+    }
+    Write-Host ''
+    $quick = Read-Choice -Prompt '  Press [Enter] to install & launch, [m] for full menu, [u] to uninstall, [q] to quit' -Default 'auto'
+    if ($quick -match '^(q|quit|0)$') { return }
+    if ($quick -match '^(u|uninstall)$') {
+        try { Invoke-UninstallChoice } catch { Write-Fail $_.Exception.Message }
+        return
+    }
+    if ($quick -match '^(auto|a|y|yes)$') {
+        try { Install-NativeStack -AutoFlow } catch { Write-Fail $_.Exception.Message }
+        return
+    }
+    if ($quick -notmatch '^(m|menu|manual)$') {
+        # Allow direct numeric shortcut (`1`..`7`, `p`) straight from the 1-Enter prompt too.
+        switch ($quick) {
+            '1' { try { Install-NativeStack } catch { Write-Fail $_.Exception.Message }; return }
+            '2' { try { Install-DockerStack } catch { Write-Fail $_.Exception.Message }; return }
+            '3' { try { Install-Binary } catch { Write-Fail $_.Exception.Message }; return }
+            '4' { try { Install-Embedder } catch { Write-Fail $_.Exception.Message }; return }
+            '5' { try { Invoke-Integrate } catch { Write-Fail $_.Exception.Message }; return }
+            '6' { try { Install-MissingTools } catch { Write-Fail $_.Exception.Message }; return }
+            '7' { if ($NeedsWsl2Helper) { try { Enable-Wsl2Stack } catch { Write-Fail $_.Exception.Message }; return } }
+            'p' { try { Update-Sfoltire } catch { Write-Fail $_.Exception.Message }; return }
+        }
+    }
 }
 Show-Menu

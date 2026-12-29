@@ -233,12 +233,10 @@ fn run_tray(exe_dir: &Path, appdata: &Path, bind: BindAddr) -> Result<(), String
                 }
             } else if id == &ids.startup {
                 if startup_item.is_checked() {
-                    if let Err(e) = create_lnk(
-                        &paths.startup,
-                        &exe_dir.join("sfoltire-tray.exe"),
-                        None,
-                        exe_dir,
-                    ) {
+                    let tray_exe = exe_dir.join("sfoltire-tray.exe");
+                    if let Err(e) =
+                        create_lnk(&paths.startup, &tray_exe, None, exe_dir, Some(&tray_exe))
+                    {
                         error_box(&e);
                     }
                 } else if paths.startup.exists() {
@@ -703,7 +701,7 @@ fn install_shortcuts(exe_dir: &Path, appdata: &Path, port: u16) -> Result<(), St
     fs::create_dir_all(&paths.folder)
         .map_err(|e| format!("create {}: {e}", paths.folder.display()))?;
     let tray_exe = exe_dir.join("sfoltire-tray.exe");
-    create_lnk(&paths.tray, &tray_exe, None, exe_dir)?;
+    create_lnk(&paths.tray, &tray_exe, None, exe_dir, Some(&tray_exe))?;
     let comspec = std::env::var_os("ComSpec")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("C:\\Windows\\System32\\cmd.exe"));
@@ -715,6 +713,7 @@ fn install_shortcuts(exe_dir: &Path, appdata: &Path, port: u16) -> Result<(), St
         // double-escaped by Command argument quoting on the menu path.
         Some("/K sfoltire.exe doctor"),
         exe_dir,
+        Some(&tray_exe),
     )?;
     fs::write(&paths.web_ui, url_file_contents(port))
         .map_err(|e| format!("write {}: {e}", paths.web_ui.display()))?;
@@ -729,6 +728,7 @@ fn install_shortcuts(exe_dir: &Path, appdata: &Path, port: u16) -> Result<(), St
         &powershell,
         Some(&uninstall_arguments()),
         exe_dir,
+        None,
     )?;
     Ok(())
 }
@@ -751,12 +751,16 @@ fn create_lnk(
     target: &Path,
     arguments: Option<&str>,
     working_dir: &Path,
+    icon_location: Option<&Path>,
 ) -> Result<(), String> {
     let mut link = mslnk::ShellLink::new(target)
         .map_err(|e| format!("create link for {}: {e}", target.display()))?;
     link.set_working_dir(Some(working_dir.to_string_lossy().into_owned()));
     if let Some(arguments) = arguments {
         link.set_arguments(Some(arguments.to_string()));
+    }
+    if let Some(icon) = icon_location {
+        link.set_icon_location(Some(icon.to_string_lossy().into_owned()));
     }
     link.create_lnk(lnk)
         .map_err(|e| format!("write {}: {e}", lnk.display()))

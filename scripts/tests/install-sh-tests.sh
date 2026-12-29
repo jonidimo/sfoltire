@@ -166,6 +166,189 @@ else
   check "update_sfoltire upgrades binary on valid SHA-256 and preserves .env" fail
 fi
 
+# Ubuntu Docker socket `permission denied` classification & handling
+[ "$(classify_docker_error 'Got permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock')" = "permission_denied" ] \
+  && check "classify_docker_error detects Ubuntu socket permission denied" ok \
+  || check "classify_docker_error detects Ubuntu socket permission denied" fail
+[ "$(classify_docker_error 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?')" = "daemon_down" ] \
+  && check "classify_docker_error detects stopped daemon" ok \
+  || check "classify_docker_error detects stopped daemon" fail
+
+# Simulate Ubuntu fresh Docker install where non-root `docker info` fails with
+# permission denied, while `sudo docker info` succeeds: ensure_docker_daemon must
+# NOT claim the daemon is down, must set DOCKER_NEEDS_SUDO=1, and emit the newgrp note.
+PERM_LOG="$( (
+  OS="linux"
+  DOCKER_NEEDS_SUDO=0
+  DOCKER_SUDO_NOTE=0
+  have() {
+    case "$1" in
+      docker|sudo|usermod) return 0 ;;
+      timeout) return 1 ;;
+      *) command -v "$1" >/dev/null 2>&1 ;;
+    esac
+  }
+  docker() {
+    if [ "${1:-}" = "info" ]; then
+      printf 'Got permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock\n' >&2
+      return 1
+    fi
+    return 0
+  }
+  sudo_run() {
+    if [ "${1:-}" = "docker" ] && [ "${2:-}" = "info" ]; then
+      return 0
+    fi
+    if [ "${1:-}" = "usermod" ]; then
+      printf 'MOCK_USERMOD:%s\n' "$*"
+      return 0
+    fi
+    return 0
+  }
+  id() {
+    if [ "${1:-}" = "-u" ]; then printf '1000\n'; return 0; fi
+    if [ "${1:-}" = "-nG" ]; then printf 'dev sudo\n'; return 0; fi
+    if [ "${1:-}" = "-un" ]; then printf 'dev\n'; return 0; fi
+    command id "$@"
+  }
+  if ensure_docker_daemon; then
+    printf 'NEEDS_SUDO=%s NOTE=%s\n' "$DOCKER_NEEDS_SUDO" "$DOCKER_SUDO_NOTE"
+  fi
+) 2>&1 )"
+printf '%s\n' "$PERM_LOG" | grep -Fq "NEEDS_SUDO=1 NOTE=1" \
+  && printf '%s\n' "$PERM_LOG" | grep -Fq "newgrp docker" \
+  && ! printf '%s\n' "$PERM_LOG" | grep -Fq "daemon is not responding" \
+  && check "ensure_docker_daemon handles Ubuntu socket permission denied via sudo + newgrp hint" ok \
+  || check "ensure_docker_daemon handles Ubuntu socket permission denied via sudo + newgrp hint" fail
+
+# Missing `docker compose` package resolution on Debian/Ubuntu (`docker-compose-v2` vs `docker-compose-plugin`)
+PKG_V2="$( (
+  have() { [ "$1" = "apt-cache" ]; }
+  apt-cache() {
+    if [ "${2:-}" = "docker-compose-v2" ]; then printf 'Package: docker-compose-v2\n'; fi
+  }
+  resolve_apt_compose_package
+) )"
+[ "$PKG_V2" = "docker-compose-v2" ] \
+  && check "resolve_apt_compose_package prefers docker-compose-v2 on Ubuntu archives" ok \
+  || check "resolve_apt_compose_package prefers docker-compose-v2 on Ubuntu archives" fail
+
+PKG_PLUGIN="$( (
+  have() { [ "$1" = "apt-cache" ]; }
+  apt-cache() {
+    if [ "${2:-}" = "docker-compose-plugin" ]; then printf 'Package: docker-compose-plugin\n'; fi
+  }
+  resolve_apt_compose_package
+) )"
+[ "$PKG_PLUGIN" = "docker-compose-plugin" ] \
+  && check "resolve_apt_compose_package falls back to docker-compose-plugin" ok \
+  || check "resolve_apt_compose_package falls back to docker-compose-plugin" fail
+
+# Low disk-space warning & RAM advisory thresholds
+[ "$(check_disk_space_mb 1536 2048)" = "low" ] \
+  && check "check_disk_space_mb flags < 2 GB as low" ok \
+  || check "check_disk_space_mb flags < 2 GB as low" fail
+[ "$(check_disk_space_mb 2048 2048)" = "ok" ] \
+  && check "check_disk_space_mb passes >= 2 GB" ok \
+  || check "check_disk_space_mb passes >= 2 GB" fail
+[ "$(check_disk_space_mb -1 2048)" = "unknown" ] \
+  && check "check_disk_space_mb handles unknown free space" ok \
+  || check "check_disk_space_mb handles unknown free space" fail
+[ "$(check_ram_mb 4096 8192)" = "low" ] \
+  && check "check_ram_mb flags < 8 GB advisory" ok \
+  || check "check_ram_mb flags < 8 GB advisory" fail
+[ "$(check_ram_mb 16384 8192)" = "ok" ] \
+  && check "check_ram_mb passes >= 8 GB" ok \
+  || check "check_ram_mb passes >= 8 GB" fail
+
+# 1-Enter auto vs --manual CLI parsing and smart recommendation
+[ "$(SFOLTIRE_INSTALL_MODE="" parse_install_mode)" = "prompt" ] \
+  && check "parse_install_mode defaults to 1-Enter prompt" ok \
+  || check "parse_install_mode defaults to 1-Enter prompt" fail
+[ "$(parse_install_mode --auto)" = "auto" ] \
+  && check "parse_install_mode recognizes --auto" ok \
+  || check "parse_install_mode recognizes --auto" fail
+[ "$(parse_install_mode --manual)" = "manual" ] \
+  && check "parse_install_mode recognizes --manual" ok \
+  || check "parse_install_mode recognizes --manual" fail
+[ "$(parse_install_mode -m)" = "manual" ] \
+  && check "parse_install_mode recognizes -m" ok \
+  || check "parse_install_mode recognizes -m" fail
+[ "$(parse_install_mode --update)" = "update" ] \
+  && check "parse_install_mode recognizes --update" ok \
+  || check "parse_install_mode recognizes --update" fail
+
+REC_LINUX_DOCKER="$( (
+  OS="linux"; ASSET="sfoltire-linux-x86_64.tar.gz"
+  PREFLIGHT_DOCKER_STATE="permission_denied"; PREFLIGHT_PG_PORTS=""; PREFLIGHT_PG17_CLI=0
+  recommend_install_action
+) )"
+[ "$REC_LINUX_DOCKER" = "docker" ] \
+  && check "recommend_install_action picks docker on Ubuntu even with socket permission_denied" ok \
+  || check "recommend_install_action picks docker on Ubuntu even with socket permission_denied" fail
+
+REC_MAC_BREW="$( (
+  OS="macos"; ASSET="sfoltire-macos-arm64.tar.gz"
+  PREFLIGHT_DOCKER_STATE="missing"
+  have() { [ "$1" = "brew" ]; }
+  [ ! -d "/Applications/Docker.app" ] || true
+  recommend_install_action
+) )"
+if [ ! -d "/Applications/Docker.app" ]; then
+  [ "$REC_MAC_BREW" = "native" ] \
+    && check "recommend_install_action picks native Homebrew stack on macOS without Docker" ok \
+    || check "recommend_install_action picks native Homebrew stack on macOS without Docker" fail
+fi
+
+# NO_COLOR / non-TTY ASCII fallback vs TTY Unicode Braille banner
+ASCII_BANNER="$( (
+  export NO_COLOR=1
+  export SFOLTIRE_FORCE_TTY=1
+  export LANG="en_US.UTF-8"
+  init_ui_theme
+  render_banner
+) )"
+printf '%s\n' "$ASCII_BANNER" | grep -Fq "| S |  sfoltire" \
+  && ! printf '%s\n' "$ASCII_BANNER" | grep -Fq "⠏" \
+  && check "NO_COLOR forces clean ASCII banner without Braille or ANSI codes" ok \
+  || check "NO_COLOR forces clean ASCII banner without Braille or ANSI codes" fail
+
+PIPE_BANNER="$( (
+  unset NO_COLOR
+  export SFOLTIRE_FORCE_TTY=0
+  export LANG="en_US.UTF-8"
+  init_ui_theme
+  render_banner
+) )"
+printf '%s\n' "$PIPE_BANNER" | grep -Fq "| S |  sfoltire" \
+  && check "non-TTY stdout forces clean ASCII banner" ok \
+  || check "non-TTY stdout forces clean ASCII banner" fail
+
+UNICODE_BANNER="$( (
+  unset NO_COLOR
+  export SFOLTIRE_FORCE_TTY=1
+  export TERM="xterm-256color"
+  export LANG="en_US.UTF-8"
+  init_ui_theme
+  render_banner
+) )"
+printf '%s\n' "$UNICODE_BANNER" | grep -Fq "⠏" \
+  && check "TTY UTF-8 without NO_COLOR renders Braille emblem" ok \
+  || check "TTY UTF-8 without NO_COLOR renders Braille emblem" fail
+
+# choose_upstream_port: interactive selection with 2+ LLM ports never pollutes CHOSEN_UPSTREAM_PORT with prompt text
+MULTI_PORT_PICK="$( (
+  PORT_INPUT="$TMP_HOME/port-input.txt"
+  printf '11434\n' >"$PORT_INPUT"
+  INPUT="$PORT_INPUT"
+  llm_ports() { printf '8080 11434'; }
+  choose_upstream_port >/dev/null
+  printf '%s' "$CHOSEN_UPSTREAM_PORT"
+) )"
+[ "$MULTI_PORT_PICK" = "11434" ] \
+  && check "choose_upstream_port sets clean numeric port when multiple LLMs are active" ok \
+  || check "choose_upstream_port sets clean numeric port when multiple LLMs are active" fail
+
 if [ "$FAILURES" -ne 0 ]; then
   printf 'FAILURES: %s\n' "$FAILURES"
   exit 1

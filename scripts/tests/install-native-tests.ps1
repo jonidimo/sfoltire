@@ -17,11 +17,13 @@ function Check {
 $tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("sfoltire-install-tests-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmpRoot -Force | Out-Null
 $env:LOCALAPPDATA = $tmpRoot
+$env:USERPROFILE = $tmpRoot
 $env:SFOLTIRE_NO_MAIN = '1'
 
 try {
     $installPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'install.ps1'
     . $installPath -NoMain -NonInteractive
+    $ErrorActionPreference = 'Continue'
     if (-not (Get-Command New-PgPassword -ErrorAction SilentlyContinue)) {
         Write-Host '[fail] dot-source defines New-PgPassword'
         exit 1
@@ -385,6 +387,169 @@ try {
     $summary = Format-NativeSummary -InstallDirPath $InstallDir -PgDataPath $PgDataDir -Port 5433 -WebUiUrl 'http://127.0.0.1:8083'
     Check 'Format-NativeSummary mentions port, data dir and uninstall' `
         (($summary -match '5433') -and ($summary -match 'pgdata') -and ($summary -match 'uninstall'))
+
+    # Option [3] upgrade smoothness: skip `sfoltire init` cleanly when `.env` already exists (default N).
+    Check 'Resolve-BinaryInitDecision: fresh install without .env runs init' `
+        ((Resolve-BinaryInitDecision -EnvExists $false -ConfirmAnswer 'n') -eq 'run_init')
+    Check 'Resolve-BinaryInitDecision: existing .env + default N skips init cleanly' `
+        ((Resolve-BinaryInitDecision -EnvExists $true -ConfirmAnswer 'n') -eq 'skip_init')
+    Check 'Resolve-BinaryInitDecision: existing .env + explicit y re-runs init' `
+        ((Resolve-BinaryInitDecision -EnvExists $true -ConfirmAnswer 'y') -eq 'run_init')
+    Check 'Resolve-BinaryInitDecision: existing .env + b returns back' `
+        ((Resolve-BinaryInitDecision -EnvExists $true -ConfirmAnswer 'b') -eq 'back')
+
+    # Full Option [3] (`Install-Binary`) upgrade simulation with existing `.env`:
+    # must NOT invoke `Invoke-Init` when default 'n' is answered.
+    $opt3Root = Join-Path $tmpRoot 'opt3-upgrade'
+    New-Item -ItemType Directory -Path $opt3Root -Force | Out-Null
+    $origInstallDir3 = $InstallDir
+    $origGatewayExe3 = $GatewayExe
+    $origTrayExe3 = $TrayExe
+    $origGetLatestTag3 = (Get-Command Get-LatestTag).ScriptBlock
+    $origGetFile3 = (Get-Command Get-File).ScriptBlock
+    $origReadConfirm3 = (Get-Command Read-Confirm).ScriptBlock
+    $origAddUserPath3 = (Get-Command Add-UserPath).ScriptBlock
+    $origInstallShortcuts3 = (Get-Command Install-Shortcuts).ScriptBlock
+    $origInvokeInit3 = (Get-Command Invoke-Init).ScriptBlock
+    $origTestDbReady3 = (Get-Command Test-DatabaseReady).ScriptBlock
+    $origInvokeNativeNoPipe3 = (Get-Command Invoke-NativeNoPipe).ScriptBlock
+    try {
+        $InstallDir = Join-Path $opt3Root 'install'
+        New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+        $GatewayExe = Join-Path $InstallDir 'sfoltire.exe'
+        $TrayExe = Join-Path $InstallDir 'sfoltire-tray.exe'
+        Set-Content -Path (Join-Path $InstallDir '.env') -Value 'SFOLTIRE_UPSTREAM=http://127.0.0.1:8080/v1' -Encoding ASCII
+
+        $pkgStage = Join-Path $opt3Root 'pkg'
+        New-Item -ItemType Directory -Path $pkgStage -Force | Out-Null
+        Set-Content -Path (Join-Path $pkgStage 'sfoltire.exe') -Value 'fake-gateway-bin' -Encoding ASCII
+        Set-Content -Path (Join-Path $pkgStage 'sfoltire-tray.exe') -Value 'fake-tray-bin' -Encoding ASCII
+        $zipAsset = Join-Path $opt3Root 'sfoltire-windows-x86_64.zip'
+        Compress-Archive -Path "$pkgStage/*" -DestinationPath $zipAsset -Force
+        $zipSha = Get-Sha256 -Path $zipAsset
+
+        $script:InvokeInitCalled = $false
+        $script:MigrateCalled = $false
+        function Get-LatestTag { return 'v0.2.1' }
+        function Get-File {
+            param([string]$Url, [string]$Out)
+            if ($Url -like '*SHA256SUMS.txt') {
+                Set-Content -Path $Out -Value "$zipSha  sfoltire-windows-x86_64.zip" -Encoding ASCII
+            } else {
+                Copy-Item -Path $zipAsset -Destination $Out -Force
+            }
+        }
+        function Add-UserPath { param([string]$Dir) }
+        function Install-Shortcuts { }
+        function Test-DatabaseReady { return $true }
+        function Invoke-NativeNoPipe { param([string]$FilePath, [string[]]$Arguments) if ($Arguments -contains 'migrate') { $script:MigrateCalled = $true }; return 0 }
+        function Invoke-Init { $script:InvokeInitCalled = $true; return $false }
+        function Read-Confirm { param([string]$Prompt, [string]$Default = 'n') return 'n' }
+
+        Install-Binary | Out-Null
+        Check 'Install-Binary (Option [3]): skips Invoke-Init when .env exists and user keeps default N' `
+            ((-not $script:InvokeInitCalled) -and $script:MigrateCalled -and (Test-Path $GatewayExe))
+    } finally {
+        $InstallDir = $origInstallDir3
+        $GatewayExe = $origGatewayExe3
+        $TrayExe = $origTrayExe3
+        Set-Item -Path Function:Get-LatestTag -Value $origGetLatestTag3
+        Set-Item -Path Function:Get-File -Value $origGetFile3
+        Set-Item -Path Function:Read-Confirm -Value $origReadConfirm3
+        Set-Item -Path Function:Add-UserPath -Value $origAddUserPath3
+        Set-Item -Path Function:Install-Shortcuts -Value $origInstallShortcuts3
+        Set-Item -Path Function:Invoke-Init -Value $origInvokeInit3
+        Set-Item -Path Function:Test-DatabaseReady -Value $origTestDbReady3
+        Set-Item -Path Function:Invoke-NativeNoPipe -Value $origInvokeNativeNoPipe3
+    }
+
+    # Low disk-space (< 2 GB = 2048 MB) & RAM (< 8 GB = 8192 MB) preflight checks.
+    Check 'Test-DiskSpaceStatus: < 2048 MB flagged as low' `
+        ((Test-DiskSpaceStatus -FreeMb 1500 -RequiredMb 2048) -eq 'low')
+    Check 'Test-DiskSpaceStatus: >= 2048 MB returns ok' `
+        ((Test-DiskSpaceStatus -FreeMb 2048 -RequiredMb 2048) -eq 'ok')
+    Check 'Test-DiskSpaceStatus: negative free space returns unknown' `
+        ((Test-DiskSpaceStatus -FreeMb -1 -RequiredMb 2048) -eq 'unknown')
+    Check 'Test-RamStatus: < 8192 MB flagged as low' `
+        ((Test-RamStatus -RamMb 4096 -AdvisoryMb 8192) -eq 'low')
+    Check 'Test-RamStatus: >= 8192 MB returns ok' `
+        ((Test-RamStatus -RamMb 16384 -AdvisoryMb 8192) -eq 'ok')
+
+    # WT_SESSION / NO_COLOR Braille vs ASCII fallback & Ready box formatting.
+    Check 'Test-UnicodeBannerSupported: Windows Terminal (WT_SESSION set, no NO_COLOR) enables Braille' `
+        (Test-UnicodeBannerSupported -HasNoColor $false -WtSession 'wt-guid-1234' -TermProgram '' -OutputRedirected $false)
+    Check 'Test-UnicodeBannerSupported: legacy conhost (no WT_SESSION) falls back to ASCII' `
+        (-not (Test-UnicodeBannerSupported -HasNoColor $false -WtSession '' -TermProgram '' -OutputRedirected $false))
+    Check 'Test-UnicodeBannerSupported: NO_COLOR forces ASCII even inside WT_SESSION' `
+        (-not (Test-UnicodeBannerSupported -HasNoColor $true -WtSession 'wt-guid-1234' -TermProgram 'vscode' -OutputRedirected $false))
+    Check 'Test-UnicodeBannerSupported: redirected output forces ASCII' `
+        (-not (Test-UnicodeBannerSupported -HasNoColor $false -WtSession 'wt-guid-1234' -TermProgram '' -OutputRedirected $true))
+
+    $brailleBanner = Format-Banner -Unicode $true
+    $asciiBanner = Format-Banner -Unicode $false
+    Check 'Format-Banner: Unicode mode contains Braille mark (U+280F)' `
+        ($brailleBanner.Contains([string][char]0x280F))
+    Check 'Format-Banner: ASCII fallback contains | S | and zero Braille' `
+        ($asciiBanner.Contains('| S |') -and (-not $asciiBanner.Contains([string][char]0x280F)))
+    $readyBox = Format-ReadyBox -Mode 'Full Native' -WebUiUrl 'http://127.0.0.1:8083' -UpstreamUrl 'http://127.0.0.1:8080/v1' -ElapsedSeconds 9 -Unicode $false
+    Check 'Format-ReadyBox: displays Web UI and exact /v1 proxy URL' `
+        ($readyBox.Contains('http://127.0.0.1:8083') -and $readyBox.Contains('http://127.0.0.1:8083/v1'))
+
+    # 1-Enter mode resolver (-Auto vs -Manual vs prompt default).
+    Check 'Resolve-InstallMode: defaults to 1-Enter prompt' `
+        ((Resolve-InstallMode -EnvMode '') -eq 'prompt')
+    Check 'Resolve-InstallMode: -Auto selects auto' `
+        ((Resolve-InstallMode -AutoFlag $true -EnvMode '') -eq 'auto')
+    Check 'Resolve-InstallMode: -Manual selects manual' `
+        ((Resolve-InstallMode -ManualFlag $true -EnvMode '') -eq 'manual')
+    Check 'Resolve-InstallMode: SFOLTIRE_INSTALL_MODE=auto selects auto' `
+        ((Resolve-InstallMode -EnvMode 'auto') -eq 'auto')
+
+    # Positive end-to-end `Install-LlamaCppZip` SHA-256 `digest` verification & extraction.
+    $llamaOkRoot = Join-Path $tmpRoot 'llama-digest-ok'
+    New-Item -ItemType Directory -Path $llamaOkRoot -Force | Out-Null
+    $origInstallDirLlama = $InstallDir
+    $origGetFileLlama = (Get-Command Get-File).ScriptBlock
+    try {
+        $InstallDir = Join-Path $llamaOkRoot 'install'
+        $llamaStage = Join-Path $llamaOkRoot 'stage'
+        New-Item -ItemType Directory -Path $llamaStage -Force | Out-Null
+        Set-Content -Path (Join-Path $llamaStage 'llama-server.exe') -Value 'fake-llama-server' -Encoding ASCII
+        $validLlamaZip = Join-Path $llamaOkRoot 'llama-b13792-bin-win-cpu-x64.zip'
+        Compress-Archive -Path "$llamaStage/*" -DestinationPath $validLlamaZip -Force
+        $validLlamaSha = Get-Sha256 -Path $validLlamaZip
+
+        Check 'Get-AssetSha256Digest: extracts lowercase 64-hex from sha256:... digest' `
+            ((Get-AssetSha256Digest -Asset ([pscustomobject]@{ digest = "sha256:$($validLlamaSha.ToUpperInvariant())" })) -eq $validLlamaSha)
+
+        function Invoke-RestMethod {
+            param([string]$Uri, [switch]$UseBasicParsing, $Headers)
+            return @(
+                [pscustomobject]@{
+                    tag_name = 'b13792'
+                    assets = @(
+                        [pscustomobject]@{
+                            name = 'llama-b13792-bin-win-cpu-x64.zip'
+                            size = 26MB
+                            digest = "sha256:$validLlamaSha"
+                            browser_download_url = 'https://example.invalid/llama-b13792-bin-win-cpu-x64.zip'
+                        }
+                    )
+                }
+            )
+        }
+        function Get-File {
+            param([string]$Url, [string]$Out)
+            Copy-Item -Path $validLlamaZip -Destination $Out -Force
+        }
+        $extractedExe = Install-LlamaCppZip
+        Check 'Install-LlamaCppZip: valid GitHub sha256 digest verifies and extracts llama-server.exe' `
+            (($null -ne $extractedExe) -and (Test-Path $extractedExe))
+    } finally {
+        if (Test-Path Function:Invoke-RestMethod) { Remove-Item -Path Function:Invoke-RestMethod -Force }
+        Set-Item -Path Function:Get-File -Value $origGetFileLlama
+        $InstallDir = $origInstallDirLlama
+    }
 } finally {
     Remove-Item -Path $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item Env:SFOLTIRE_NO_MAIN -ErrorAction SilentlyContinue

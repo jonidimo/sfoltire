@@ -27,14 +27,110 @@ LMSTUDIO_URL="https://lmstudio.ai/"
 FFMPEG_URL="https://ffmpeg.org/download.html"
 POSTGRES_URL="https://www.postgresql.org/download/"
 
-# -- output ---------------------------------------------------------------
+# -- output & visual theme (zero external CLI deps) -----------------------
+C_TEAL=""
+C_OK=""
+C_WARN=""
+C_DIM=""
+C_BOLD=""
+C_RST=""
+UI_UNICODE=0
+AUTO_FLOW=0
+DOCKER_NEEDS_SUDO=0
+DOCKER_SUDO_NOTE=0
+
+should_use_unicode_banner() {
+  # Honor NO_COLOR (any set value, including empty, disables color/unicode flair).
+  if [ -n "${NO_COLOR+x}" ]; then return 1; fi
+  if [ "${TERM:-}" = "dumb" ]; then return 1; fi
+  if [ "${SFOLTIRE_FORCE_TTY:-0}" != "1" ] && [ ! -t 1 ]; then return 1; fi
+  local loc="${LC_ALL:-${LC_CTYPE:-${LANG:-}}}"
+  case "$loc" in
+    *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) return 0 ;;
+    C|POSIX) return 1 ;;
+  esac
+  # Modern macOS and Linux interactive TTYs default to UTF-8 when unset.
+  return 0
+}
+
+init_ui_theme() {
+  C_TEAL=""
+  C_OK=""
+  C_WARN=""
+  C_DIM=""
+  C_BOLD=""
+  C_RST=""
+  UI_UNICODE=0
+  if should_use_unicode_banner; then
+    UI_UNICODE=1
+    case "${COLORTERM:-}" in
+      *truecolor*|*24bit*) C_TEAL="$(printf '\033[38;2;94;234;212m')" ;;
+      *)                   C_TEAL="$(printf '\033[1;36m')" ;;
+    esac
+    C_OK="$(printf '\033[32m')"
+    C_WARN="$(printf '\033[33m')"
+    C_DIM="$(printf '\033[2m')"
+    C_BOLD="$(printf '\033[1m')"
+    C_RST="$(printf '\033[0m')"
+  fi
+}
+
 say()  { printf '%s\n' "$*"; }
-step() { printf '\n== %s ==\n' "$*"; }
-ok()   { printf '  [ok] %s\n' "$*"; }
-warn() { printf '  [!!] %s\n' "$*"; }
-info() { printf '  --  %s\n' "$*"; }
+step() { printf '\n%s== %s ==%s\n' "$C_TEAL" "$*" "$C_RST"; }
+step_n() { # step_n CUR TOTAL TITLE
+  local cur=$1 total=$2
+  shift 2
+  printf '\n%s[%s/%s]%s %s%s%s\n' "$C_TEAL" "$cur" "$total" "$C_RST" "$C_BOLD" "$*" "$C_RST"
+}
+ok()   { printf '  %s[ok]%s %s\n' "$C_OK" "$C_RST" "$*"; }
+warn() { printf '  %s[!!]%s %s\n' "$C_WARN" "$C_RST" "$*"; }
+info() { printf '  %s--%s   %s\n' "$C_DIM" "$C_RST" "$*"; }
 die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
+
+render_banner() {
+  if [ "$UI_UNICODE" -eq 1 ]; then
+    printf '\n'
+    printf '  %s╭───╮%s\n' "$C_TEAL" "$C_RST"
+    printf '  %s│ ⠏ │%s  %ssfoltire%s  %s·  offline context gateway & truth ledger%s\n' "$C_TEAL" "$C_RST" "$C_BOLD" "$C_RST" "$C_DIM" "$C_RST"
+    printf '  %s╰───╯%s  %sYour AI App → sfoltire (:8083) → Your Local AI%s\n' "$C_TEAL" "$C_RST" "$C_DIM" "$C_RST"
+  else
+    printf '\n'
+    printf '  +---+\n'
+    printf '  | S |  sfoltire  -  offline context gateway & truth ledger\n'
+    printf '  +---+  Your AI App -> sfoltire (:8083) -> Your Local AI\n'
+  fi
+}
+
+render_ready_box() { # render_ready_box MODE UPSTREAM_URL [ELAPSED_SECS]
+  local mode="${1:-ready}" upstream="${2:-configured in .env}" elapsed="${3:-}"
+  local proxy_url="${WEB_UI}/v1" mcp_url="${WEB_UI}/mcp"
+  printf '\n'
+  if [ "$UI_UNICODE" -eq 1 ]; then
+    printf '  %s╭──────────────────────────────────────────────────────────────╮%s\n' "$C_TEAL" "$C_RST"
+    printf '  %s│%s  %sReady%s (%s)%s\n' "$C_TEAL" "$C_RST" "$C_BOLD" "$C_RST" "$mode" "${elapsed:+ · ${elapsed}s}"
+    printf '  %s├──────────────────────────────────────────────────────────────┤%s\n' "$C_TEAL" "$C_RST"
+    printf '  %s│%s  Web UI       : %s%s%s\n' "$C_TEAL" "$C_RST" "$C_TEAL" "$WEB_UI" "$C_RST"
+    printf '  %s│%s  OpenAI Proxy : %s%s%s\n' "$C_TEAL" "$C_RST" "$C_BOLD" "$proxy_url" "$C_RST"
+    printf '  %s│%s                 (paste into OpenCode / Pi / Cherry Studio)\n' "$C_TEAL" "$C_RST"
+    printf '  %s│%s  Claude Code  : %s  +  MCP %s\n' "$C_TEAL" "$C_RST" "$WEB_UI" "$mcp_url"
+    printf '  %s│%s  Upstream LLM : %s\n' "$C_TEAL" "$C_RST" "$upstream"
+    printf '  %s╰──────────────────────────────────────────────────────────────╯%s\n' "$C_TEAL" "$C_RST"
+  else
+    printf '  +--------------------------------------------------------------+\n'
+    printf '  |  Ready (%s)%s\n' "$mode" "${elapsed:+ - ${elapsed}s}"
+    printf '  +--------------------------------------------------------------+\n'
+    printf '  |  Web UI       : %s\n' "$WEB_UI"
+    printf '  |  OpenAI Proxy : %s\n' "$proxy_url"
+    printf '  |                 (paste into OpenCode / Pi / Cherry Studio)\n'
+    printf '  |  Claude Code  : %s  +  MCP %s\n' "$WEB_UI" "$mcp_url"
+    printf '  |  Upstream LLM : %s\n' "$upstream"
+    printf '  +--------------------------------------------------------------+\n'
+  fi
+  if [ "$DOCKER_SUDO_NOTE" -eq 1 ]; then
+    info "run 'newgrp docker' or log out/in to run docker without sudo"
+  fi
+}
 
 # -- input (works under `curl | bash`) ------------------------------------
 INPUT=""
@@ -87,6 +183,17 @@ confirm() {
   esac
   case "$(lower "$REPLY")" in y|yes) return 0 ;; esac
   return 1
+}
+
+# confirm_yes PROMPT -> 0 yes (default on Enter), 1 no, 2 back.
+confirm_yes() {
+  ask "$1 [Y/n] (b=back, q=quit): " "y"
+  case "$NAV" in
+    quit) say ""; info "canceled: exiting the installer"; exit 0 ;;
+    back) return 2 ;;
+  esac
+  case "$(lower "$REPLY")" in n|no) return 1 ;; esac
+  return 0
 }
 
 # Returns 0 when the last prompt asked to go back; quits on `q`; else 1.
@@ -186,25 +293,232 @@ harness_list() {
   printf '%s' "${found# }"
 }
 
-header() {
-  say "sfoltire installer"
-  say "  os:     $OS $ARCH${DISTRO:+ ($DISTRO $DISTRO_VERSION)}"
-  if have docker; then
-    ok "docker: $(docker --version 2>/dev/null | head -1)"
-  else
-    info "docker: not found"
+ensure_macos_pg17_path() {
+  # postgresql@17 is keg-only in Homebrew: prepend its bin/ whenever present so
+  # preflight, tool_present, and setup_native_postgres see psql/createdb/pg_config.
+  if [ "$OS" = "macos" ] && have brew; then
+    local brew_prefix=""
+    brew_prefix="$(brew --prefix postgresql@17 2>/dev/null || true)"
+    if [ -n "$brew_prefix" ] && [ -d "$brew_prefix/bin" ]; then
+      case ":${PATH}:" in
+        *":${brew_prefix}/bin:"*) ;;
+        *) PATH="${brew_prefix}/bin:${PATH}"; export PATH ;;
+      esac
+    fi
   fi
-  local pg=""
-  port_open 127.0.0.1 5432 && pg="$pg :5432"
-  port_open 127.0.0.1 5433 && pg="$pg :5433"
-  if [ -n "$pg" ]; then info "postgres: listening on$pg"; else info "postgres: not listening on :5432/:5433"; fi
-  if port_open 127.0.0.1 8082; then ok "embedder: listening on :8082"; else info "embedder: not listening on :8082"; fi
-  local llm
-  llm="$(llm_ports)"
-  if [ -n "$llm" ]; then info "local LLM: :${llm// /, :}"; else info "local LLM: none of :8080 :1234 :11434 :5000"; fi
-  local harnesses
-  harnesses="$(harness_list)"
-  if [ -n "$harnesses" ]; then info "harnesses: $harnesses"; else info "harnesses: none detected"; fi
+}
+
+detect_ram_mb() {
+  local kb="" bytes=""
+  if [ "$OS" = "linux" ] && [ -r /proc/meminfo ]; then
+    kb="$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null || true)"
+    case "$kb" in ''|*[!0-9]*) ;; *) printf '%s' "$((kb / 1024))"; return 0 ;; esac
+  elif [ "$OS" = "macos" ] && have sysctl; then
+    bytes="$(sysctl -n hw.memsize 2>/dev/null || true)"
+    case "$bytes" in ''|*[!0-9]*) ;; *) printf '%s' "$((bytes / 1048576))"; return 0 ;; esac
+  fi
+  printf '0'
+}
+
+detect_disk_free_mb() { # detect_disk_free_mb [PATH] -> integer MB or -1
+  local target="${1:-$HOME}" mb="" kb=""
+  while [ -n "$target" ] && [ ! -d "$target" ] && [ "$target" != "/" ]; do
+    target="$(dirname "$target")"
+  done
+  [ -d "$target" ] || target="."
+  mb="$(df -Pm "$target" 2>/dev/null | awk 'NR==2 { print $4 }' || true)"
+  case "$mb" in
+    ''|*[!0-9]*)
+      kb="$(df -Pk "$target" 2>/dev/null | awk 'NR==2 { print $4 }' || true)"
+      case "$kb" in ''|*[!0-9]*) printf '%s' "-1" ;; *) printf '%s' "$((kb / 1024))" ;; esac
+      ;;
+    *) printf '%s' "$mb" ;;
+  esac
+}
+
+check_disk_space_mb() { # check_disk_space_mb FREE_MB [MIN_MB=2048] -> ok | low | unknown
+  local free="${1:--1}" req="${2:-2048}"
+  case "$free" in
+    ''|-*|*[!0-9]*) printf 'unknown'; return 0 ;;
+  esac
+  if [ "$free" -lt "$req" ]; then
+    printf 'low'
+  else
+    printf 'ok'
+  fi
+}
+
+check_ram_mb() { # check_ram_mb RAM_MB [ADVISORY_MB=8192] -> ok | low | unknown
+  local ram="${1:-0}" req="${2:-8192}"
+  case "$ram" in
+    ''|0|*[!0-9]*) printf 'unknown'; return 0 ;;
+  esac
+  if [ "$ram" -lt "$req" ]; then
+    printf 'low'
+  else
+    printf 'ok'
+  fi
+}
+
+format_gb_from_mb() { # format_gb_from_mb MB -> "15.6 GB"
+  local mb="${1:-0}"
+  case "$mb" in
+    ''|-*|0|*[!0-9]*) printf 'n/a'; return 0 ;;
+  esac
+  awk -v m="$mb" 'BEGIN { printf "%.1f GB", m / 1024.0 }'
+}
+
+classify_docker_error() { # classify_docker_error STDERR -> permission_denied | daemon_down | other
+  local msg
+  msg="$(lower "${1:-}")"
+  case "$msg" in
+    *"permission denied"*)
+      printf 'permission_denied'
+      ;;
+    *"cannot connect to the docker daemon"*|*"is the docker daemon running"*|*"error during connect"*|*"connection refused"*)
+      printf 'daemon_down'
+      ;;
+    *)
+      printf 'other'
+      ;;
+  esac
+}
+
+PREFLIGHT_RAM_MB=0
+PREFLIGHT_DISK_MB=-1
+PREFLIGHT_DISK_STATE="unknown"
+PREFLIGHT_RAM_STATE="unknown"
+PREFLIGHT_DOCKER_STATE="missing"
+PREFLIGHT_COMPOSE_OK=0
+PREFLIGHT_PG_PORTS=""
+PREFLIGHT_PG17_CLI=0
+PREFLIGHT_LLM_PORTS=""
+PREFLIGHT_HARNESSES=""
+
+run_preflight() {
+  ensure_macos_pg17_path
+  PREFLIGHT_RAM_MB="$(detect_ram_mb)"
+  PREFLIGHT_DISK_MB="$(detect_disk_free_mb "$DATA_DIR")"
+  PREFLIGHT_DISK_STATE="$(check_disk_space_mb "$PREFLIGHT_DISK_MB" 2048)"
+  PREFLIGHT_RAM_STATE="$(check_ram_mb "$PREFLIGHT_RAM_MB" 8192)"
+  PREFLIGHT_DOCKER_STATE="missing"
+  PREFLIGHT_COMPOSE_OK=0
+  if have docker; then
+    local derr="" drc=0
+    if have timeout; then
+      derr="$(timeout 6 docker info 2>&1 >/dev/null)" || drc=$?
+    else
+      derr="$(docker info 2>&1 >/dev/null)" || drc=$?
+    fi
+    if [ "$drc" -eq 0 ]; then
+      PREFLIGHT_DOCKER_STATE="ready"
+    else
+      case "$(classify_docker_error "$derr")" in
+        permission_denied) PREFLIGHT_DOCKER_STATE="permission_denied" ;;
+        *)
+          if docker_service_is_inactive; then
+            PREFLIGHT_DOCKER_STATE="service_inactive"
+          else
+            PREFLIGHT_DOCKER_STATE="daemon_down"
+          fi
+          ;;
+      esac
+    fi
+    if docker compose version >/dev/null 2>&1; then
+      PREFLIGHT_COMPOSE_OK=1
+    fi
+  fi
+  PREFLIGHT_PG_PORTS=""
+  if port_open 127.0.0.1 5432; then PREFLIGHT_PG_PORTS="${PREFLIGHT_PG_PORTS} :5432"; fi
+  if port_open 127.0.0.1 5433; then PREFLIGHT_PG_PORTS="${PREFLIGHT_PG_PORTS} :5433"; fi
+  PREFLIGHT_PG_PORTS="${PREFLIGHT_PG_PORTS# }"
+  PREFLIGHT_PG17_CLI=0
+  if have psql && pg_is_17 "$(psql --version 2>/dev/null)"; then
+    PREFLIGHT_PG17_CLI=1
+  fi
+  PREFLIGHT_LLM_PORTS="$(llm_ports)"
+  PREFLIGHT_HARNESSES="$(harness_list)"
+}
+
+recommend_install_action() {
+  # Prints "docker" or "native" based on OS and preflight state.
+  if [ "$OS" = "macos" ]; then
+    if [ "$PREFLIGHT_DOCKER_STATE" = "ready" ] || [ -d "/Applications/Docker.app" ]; then
+      printf 'docker'
+      return 0
+    fi
+    if have brew && [ -n "$ASSET" ]; then
+      printf 'native'
+      return 0
+    fi
+    printf 'docker'
+    return 0
+  fi
+  # Linux: if Docker is missing, prebuilt binary exists, and PG17 is already
+  # listening locally, native avoids installing Docker needlessly.
+  if [ "$PREFLIGHT_DOCKER_STATE" = "missing" ] && [ -n "$ASSET" ] \
+     && [ -n "$PREFLIGHT_PG_PORTS" ] && [ "$PREFLIGHT_PG17_CLI" -eq 1 ]; then
+    printf 'native'
+    return 0
+  fi
+  printf 'docker'
+}
+
+header() {
+  init_ui_theme
+  run_preflight
+  render_banner
+
+  local os_cell ram_cell docker_cell pg_part llm_cell harness_part
+  os_cell="${OS}/${ARCH}${DISTRO:+ (${DISTRO}${DISTRO_VERSION:+ ${DISTRO_VERSION}})}"
+  ram_cell="$(format_gb_from_mb "$PREFLIGHT_RAM_MB") RAM / $(format_gb_from_mb "$PREFLIGHT_DISK_MB") free"
+
+  case "$PREFLIGHT_DOCKER_STATE" in
+    ready)
+      if [ "$PREFLIGHT_COMPOSE_OK" -eq 1 ]; then docker_cell="Docker + Compose v2 ready"
+      else docker_cell="Docker ready (Compose v2 missing)"; fi
+      ;;
+    permission_denied) docker_cell="Docker up (socket needs sudo/group)" ;;
+    service_inactive)  docker_cell="Docker installed (service stopped)" ;;
+    daemon_down)       docker_cell="Docker installed (daemon stopped)" ;;
+    *)                 docker_cell="Docker not installed" ;;
+  esac
+  if [ -n "$PREFLIGHT_PG_PORTS" ]; then
+    pg_part="PG ${PREFLIGHT_PG_PORTS}"
+  elif [ "$PREFLIGHT_PG17_CLI" -eq 1 ]; then
+    pg_part="psql 17 ready"
+  else
+    pg_part="PG none"
+  fi
+  docker_cell="${docker_cell} · ${pg_part}"
+
+  if [ -n "$PREFLIGHT_LLM_PORTS" ]; then
+    llm_cell="LLM :${PREFLIGHT_LLM_PORTS// / :}"
+  else
+    llm_cell="LLM none (:8080/:1234/:11434/:5000)"
+  fi
+  if [ -n "$PREFLIGHT_HARNESSES" ]; then
+    harness_part="$PREFLIGHT_HARNESSES"
+  else
+    harness_part="no harness detected"
+  fi
+
+  say ""
+  printf '  %s%-16s%s %-36s %s%-16s%s %s\n' \
+    "$C_DIM" "OS / ARCH" "$C_RST" "$os_cell" \
+    "$C_DIM" "RAM / DISK FREE" "$C_RST" "$ram_cell"
+  printf '  %s%-16s%s %-36s %s%-16s%s %s\n' \
+    "$C_DIM" "DOCKER / PG17" "$C_RST" "$docker_cell" \
+    "$C_DIM" "LLM / HARNESSES" "$C_RST" "${llm_cell} · ${harness_part}"
+  if port_open 127.0.0.1 8082; then
+    info "embedder already listening on :8082"
+  fi
+  if [ "$PREFLIGHT_DISK_STATE" = "low" ]; then
+    warn "low disk space: $(format_gb_from_mb "$PREFLIGHT_DISK_MB") free (< 2.0 GB recommended for images + Harrier-0.6B weights)"
+  fi
+  if [ "$PREFLIGHT_RAM_STATE" = "low" ]; then
+    info "advisory: $(format_gb_from_mb "$PREFLIGHT_RAM_MB") total RAM detected (< 8.0 GB; prefer Q4_K_M embedder or /u/<alias>/v1 upstream)"
+  fi
 }
 
 # -- download / verify ----------------------------------------------------
@@ -363,8 +677,33 @@ ${label}"
   info "recorded externally installed tool: $id ($RECORDED_TOOLS_FILE)"
 }
 
-docker_daemon_ok() { # -> 0 when `docker info` answers (bounded where timeout exists)
+run_docker() {
+  if [ "$DOCKER_NEEDS_SUDO" -eq 1 ]; then
+    sudo_run docker "$@"
+  else
+    docker "$@"
+  fi
+}
+
+docker_info_stderr() { # captures stderr of `docker info`; returns docker exit code
+  have docker || return 127
+  if have timeout; then
+    timeout 10 docker info 2>&1 >/dev/null
+    return $?
+  fi
+  docker info 2>&1 >/dev/null
+}
+
+docker_daemon_ok() { # -> 0 when `run_docker info` answers (bounded where timeout exists)
   have docker || return 1
+  if [ "$DOCKER_NEEDS_SUDO" -eq 1 ]; then
+    if have timeout && [ "$(id -u)" -eq 0 ]; then
+      timeout 10 docker info >/dev/null 2>&1
+      return $?
+    fi
+    sudo_run docker info >/dev/null 2>&1
+    return $?
+  fi
   if have timeout; then
     timeout 10 docker info >/dev/null 2>&1
     return $?
@@ -372,11 +711,63 @@ docker_daemon_ok() { # -> 0 when `docker info` answers (bounded where timeout ex
   docker info >/dev/null 2>&1
 }
 
+docker_service_is_inactive() {
+  [ "$OS" = "linux" ] || return 1
+  have systemctl || return 1
+  # Verify unit exists on systemd hosts and is not currently active.
+  if systemctl list-unit-files docker.service 2>/dev/null | grep -q 'docker\.service'; then
+    ! systemctl is-active --quiet docker 2>/dev/null
+    return $?
+  fi
+  return 1
+}
+
+ensure_user_in_docker_group() {
+  [ "$OS" = "linux" ] || return 0
+  [ "$(id -u)" -ne 0 ] || return 0
+  local target_user="${SUDO_USER:-${USER:-$(id -un 2>/dev/null || true)}}"
+  [ -n "$target_user" ] || return 0
+  if id -nG "$target_user" 2>/dev/null | tr ' ' '\n' | grep -qx 'docker'; then
+    return 0
+  fi
+  if have usermod; then
+    info "adding user '$target_user' to the 'docker' group for future shells"
+    sudo_run usermod -aG docker "$target_user" || warn "could not add '$target_user' to docker group"
+  fi
+}
+
+handle_docker_socket_permission() {
+  warn "Docker socket permission denied (/var/run/docker.sock is not accessible in this shell)"
+  ensure_user_in_docker_group
+  DOCKER_NEEDS_SUDO=1
+  DOCKER_SUDO_NOTE=1
+  if ! docker_daemon_ok; then
+    if [ "$OS" = "linux" ] && have systemctl; then
+      info "enabling and starting docker.service..."
+      sudo_run systemctl enable --now docker || true
+    fi
+  fi
+  if docker_daemon_ok; then
+    ok "Docker Engine reachable via sudo for this install step"
+    info "run 'newgrp docker' or log out/in to run docker without sudo"
+    return 0
+  fi
+  DOCKER_NEEDS_SUDO=0
+  warn "Docker Engine is still unreachable via sudo"
+  return 1
+}
+
 wait_docker_daemon() { # wait_docker_daemon SECONDS -> 0 once the daemon answers
-  local tries=$(( (${1:-90} + 1) / 2 )) i=0 start tick=15
+  local tries=$(( (${1:-90} + 1) / 2 )) i=0 start tick=15 err="" rc=0
   start="$SECONDS"
   while [ "$i" -lt "$tries" ]; do
     if docker_daemon_ok; then return 0; fi
+    rc=0
+    err="$(docker_info_stderr)" || rc=$?
+    if [ "$rc" -eq 0 ]; then return 0; fi
+    if [ "$(classify_docker_error "$err")" = "permission_denied" ]; then
+      handle_docker_socket_permission && return 0
+    fi
     i=$((i + 1))
     # Elapsed-seconds tick every 15s: a silent 90s wait looks frozen.
     if [ $((SECONDS - start)) -ge "$tick" ]; then
@@ -388,16 +779,54 @@ wait_docker_daemon() { # wait_docker_daemon SECONDS -> 0 once the daemon answers
   docker_daemon_ok
 }
 
-# Installed-but-not-running: offer to start it now and wait, or go back. The
-# Docker stack never runs compose before this returns 0.
+# Installed-but-not-running or socket permission denied: handle Ubuntu socket
+# group membership and inactive docker.service cleanly before compose runs.
 ensure_docker_daemon() {
-  docker_daemon_ok && return 0
+  DOCKER_NEEDS_SUDO=0
+  if docker_daemon_ok; then return 0; fi
+  local err="" rc=0
+  err="$(docker_info_stderr)" || rc=$?
+  if [ "$rc" -eq 0 ]; then return 0; fi
+  if [ "$(classify_docker_error "$err")" = "permission_denied" ]; then
+    handle_docker_socket_permission && return 0
+  fi
+
+  if [ "$AUTO_FLOW" -eq 1 ]; then
+    case "$OS" in
+      linux)
+        if have systemctl; then
+          info "docker.service is inactive; enabling and starting it now..."
+          sudo_run systemctl enable --now docker || warn "could not start docker.service"
+          if wait_docker_daemon 90; then
+            ok "Docker daemon is responding"
+            return 0
+          fi
+        fi
+        ;;
+      macos)
+        if [ -d "/Applications/Docker.app" ]; then
+          info "starting Docker Desktop (accept its first-run prompt if shown)..."
+          open -a Docker >/dev/null 2>&1 || true
+          if wait_docker_daemon 90; then
+            ok "Docker daemon is responding"
+            return 0
+          fi
+        fi
+        ;;
+    esac
+  fi
+
   while :; do
-    warn "docker is installed but the daemon is not responding (docker info failed)"
-    say "  1) Launch Docker Desktop / start the Docker engine now and wait up to 90s"
-    say "     (accept the first-run prompt if shown)"
+    if docker_service_is_inactive; then
+      warn "docker.service is installed via systemd but currently stopped"
+      say "  1) Enable and start docker.service now (sudo systemctl enable --now docker)"
+    else
+      warn "docker is installed but the engine is not running yet"
+      say "  1) Launch Docker Desktop / start the Docker engine now and wait up to 90s"
+      say "     (accept the first-run prompt if shown)"
+    fi
     say "  b) back"
-    ask "choose [1, b]: " "b"
+    ask "choose [1, b] (Enter = 1): " "1"
     if nav_back_or_quit; then return 1; fi
     case "$REPLY" in
       1)
@@ -412,8 +841,8 @@ ensure_docker_daemon() {
             ;;
           linux)
             if have systemctl; then
-              info "starting the docker service"
-              sudo_run systemctl start docker || warn "could not start the docker service"
+              info "enabling and starting docker.service"
+              sudo_run systemctl enable --now docker || warn "could not start docker.service"
             else
               warn "no systemctl found; start the Docker engine manually"
             fi
@@ -776,7 +1205,11 @@ install_macos_pgvector() { # build pgvector v0.8.7 against Homebrew postgresql@1
     return 0
   fi
   have git || { warn "git is required to build pgvector from source"; return 1; }
-  have make || { warn "make is required to build pgvector (xcode-select --install)"; return 1; }
+  have make || { warn "make is required to build pgvector (run: xcode-select --install)"; return 1; }
+  if ! have cc && ! have clang; then
+    warn "no C compiler found to build pgvector (run: xcode-select --install)"
+    return 1
+  fi
   src="$(mktemp -d "${TMPDIR:-/tmp}/sfoltire-pgvector.XXXXXX")" || return 1
   info "building pgvector v0.8.7 against PostgreSQL 17 from source"
   git clone --depth 1 --branch v0.8.7 https://github.com/pgvector/pgvector.git "$src/pgvector" || rc=$?
@@ -790,19 +1223,26 @@ install_macos_pgvector() { # build pgvector v0.8.7 against Homebrew postgresql@1
 install_postgres() {
   case "$OS" in
     macos)
-      confirm "install PostgreSQL 17 + pgvector with Homebrew now?" || return 1
+      if [ "$AUTO_FLOW" -ne 1 ]; then
+        confirm "install PostgreSQL 17 + pgvector with Homebrew now?" || return 1
+      fi
       brew_install postgresql@17 || return 1
+      ensure_macos_pg17_path
       install_macos_pgvector
       ;;
     linux)
       case "$DISTRO" in
         debian|ubuntu|linuxmint|pop) install_postgres_apt ;;
         fedora|rhel|centos|rocky|almalinux)
-          confirm "install PostgreSQL 17 + pgvector with dnf now?" || return 1
+          if [ "$AUTO_FLOW" -ne 1 ]; then
+            confirm "install PostgreSQL 17 + pgvector with dnf now?" || return 1
+          fi
           sudo_run dnf install -y postgresql17-server postgresql17-pgvector
           ;;
         arch|manjaro)
-          confirm "install PostgreSQL + pgvector with pacman now?" || return 1
+          if [ "$AUTO_FLOW" -ne 1 ]; then
+            confirm "install PostgreSQL + pgvector with pacman now?" || return 1
+          fi
           sudo_run pacman -S --needed --noconfirm postgresql pgvector
           ;;
         *) warn "no package recipe for $DISTRO"; info "official downloads: $POSTGRES_URL"; return 1 ;;
@@ -813,12 +1253,14 @@ install_postgres() {
 
 install_postgres_apt() {
   local codename rc=0 repo_line=""
-  confirm "add the PGDG repository and install PostgreSQL 17 + pgvector now?" || rc=$?
-  case "$rc" in
-    0) ;;
-    2) return 1 ;;
-    *) return 1 ;;
-  esac
+  if [ "$AUTO_FLOW" -ne 1 ]; then
+    confirm "add the PGDG repository and install PostgreSQL 17 + pgvector now?" || rc=$?
+    case "$rc" in
+      0) ;;
+      2) return 1 ;;
+      *) return 1 ;;
+    esac
+  fi
   # shellcheck disable=SC1091
   codename="$(. /etc/os-release >/dev/null 2>&1 && printf '%s' "${VERSION_CODENAME:-}")"
   [ -n "$codename" ] || { warn "could not read VERSION_CODENAME from /etc/os-release"; return 1; }
@@ -947,25 +1389,22 @@ setup_native_postgres() {
     ""|CHANGE_ME) pw=""; url="" ;;
   esac
 
-  # postgresql@17 is keg-only in Homebrew: its bin/ is not on PATH, so
-  # psql/createdb stay invisible until the prefix is prepended explicitly.
-  if [ "$OS" = "macos" ] && have brew; then
-    local brew_prefix=""
-    brew_prefix="$(brew --prefix postgresql@17 2>/dev/null || true)"
-    if [ -n "$brew_prefix" ] && [ -d "$brew_prefix/bin" ]; then
-      PATH="$brew_prefix/bin:$PATH"
-      export PATH
-    fi
-  fi
+  ensure_macos_pg17_path
 
   if have psql && pg_is_17 "$(psql --version 2>/dev/null)"; then
     ok "PostgreSQL 17 client found: $(psql --version 2>/dev/null | head -1)"
   else
     rc=0
-    confirm "install PostgreSQL 17 + pgvector locally now (no Docker)?" || rc=$?
+    if [ "$AUTO_FLOW" -ne 1 ]; then
+      confirm "install PostgreSQL 17 + pgvector locally now (no Docker)?" || rc=$?
+    fi
     case "$rc" in
       2) return 1 ;;
-      0) install_postgres || { warn "PostgreSQL install did not finish"; return 1; } ;;
+      0)
+        install_postgres || { warn "PostgreSQL install did not finish"; return 1; }
+        ensure_macos_pg17_path
+        record_external_tool postgres "PostgreSQL 17"
+        ;;
       *) warn "skipping local PostgreSQL; the gateway stays red until a database is reachable"; return 1 ;;
     esac
   fi
@@ -1110,24 +1549,52 @@ uninstall_sfoltire() {
 }
 
 # -- Docker ---------------------------------------------------------------
+resolve_apt_compose_package() {
+  # Debian/Ubuntu archives ship `docker-compose-v2`; Docker's official apt
+  # repository ships `docker-compose-plugin`. Pick whichever apt knows first.
+  if have apt-cache; then
+    if apt-cache show docker-compose-v2 2>/dev/null | grep -q '^Package:'; then
+      printf 'docker-compose-v2'
+      return 0
+    fi
+    if apt-cache show docker-compose-plugin 2>/dev/null | grep -q '^Package:'; then
+      printf 'docker-compose-plugin'
+      return 0
+    fi
+  fi
+  printf 'docker-compose-v2'
+}
+
 install_docker_engine() {
-  local rc=0
+  local rc=0 compose_pkg
   case "$DISTRO" in
     debian|ubuntu|linuxmint|pop)
-      confirm "install docker.io + docker-compose-v2 with apt now?" || rc=$?
-      [ "$rc" -eq 0 ] || return 1
+      if [ "$AUTO_FLOW" -ne 1 ]; then
+        confirm "install docker.io + docker-compose-v2 with apt now?" || rc=$?
+        [ "$rc" -eq 0 ] || return 1
+      fi
       sudo_run apt-get update || return 1
-      sudo_run env DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io docker-compose-v2 || return 1
+      compose_pkg="$(resolve_apt_compose_package)"
+      sudo_run env DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io "$compose_pkg" \
+        || sudo_run env DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io docker-compose-plugin \
+        || return 1
+      if have systemctl; then
+        sudo_run systemctl enable --now docker || true
+      fi
       ;;
     fedora|rhel|centos|rocky|almalinux)
-      confirm "install docker + docker-compose-plugin with dnf now?" || rc=$?
-      [ "$rc" -eq 0 ] || return 1
+      if [ "$AUTO_FLOW" -ne 1 ]; then
+        confirm "install docker + docker-compose-plugin with dnf now?" || rc=$?
+        [ "$rc" -eq 0 ] || return 1
+      fi
       sudo_run dnf install -y docker docker-compose-plugin || return 1
       sudo_run systemctl enable --now docker || return 1
       ;;
     arch|manjaro)
-      confirm "install docker + docker-compose with pacman now?" || rc=$?
-      [ "$rc" -eq 0 ] || return 1
+      if [ "$AUTO_FLOW" -ne 1 ]; then
+        confirm "install docker + docker-compose with pacman now?" || rc=$?
+        [ "$rc" -eq 0 ] || return 1
+      fi
       sudo_run pacman -S --needed --noconfirm docker docker-compose || return 1
       sudo_run systemctl enable --now docker || return 1
       ;;
@@ -1137,7 +1604,9 @@ install_docker_engine() {
       return 1
       ;;
   esac
-  info "log out and back in so the docker group applies (sudo usermod -aG docker \$USER)"
+  ensure_user_in_docker_group
+  DOCKER_SUDO_NOTE=1
+  info "run 'newgrp docker' or log out/in to run docker without sudo"
   have docker
 }
 
@@ -1202,20 +1671,31 @@ docker_missing_menu() { # -> 0 if docker appeared
 }
 
 install_compose_plugin() {
+  local pkg=""
   case "$OS" in
     macos) brew_install docker-compose ;;
     linux)
       case "$DISTRO" in
         debian|ubuntu|linuxmint|pop)
-          confirm "install docker-compose-v2 with apt now?" || return 1
-          sudo_run env DEBIAN_FRONTEND=noninteractive apt-get install -y docker-compose-v2
+          pkg="$(resolve_apt_compose_package)"
+          if [ "$AUTO_FLOW" -ne 1 ]; then
+            confirm "install $pkg (Docker Compose v2) with apt now?" || return 1
+          fi
+          sudo_run apt-get update || true
+          pkg="$(resolve_apt_compose_package)"
+          sudo_run env DEBIAN_FRONTEND=noninteractive apt-get install -y "$pkg" \
+            || sudo_run env DEBIAN_FRONTEND=noninteractive apt-get install -y docker-compose-plugin
           ;;
         fedora|rhel|centos|rocky|almalinux)
-          confirm "install docker-compose-plugin with dnf now?" || return 1
+          if [ "$AUTO_FLOW" -ne 1 ]; then
+            confirm "install docker-compose-plugin with dnf now?" || return 1
+          fi
           sudo_run dnf install -y docker-compose-plugin
           ;;
         arch|manjaro)
-          confirm "install docker-compose with pacman now?" || return 1
+          if [ "$AUTO_FLOW" -ne 1 ]; then
+            confirm "install docker-compose with pacman now?" || return 1
+          fi
           sudo_run pacman -S --needed --noconfirm docker-compose
           ;;
         *) warn "install the Compose plugin manually: $COMPOSE_URL"; return 1 ;;
@@ -1225,20 +1705,20 @@ install_compose_plugin() {
 }
 
 # -- native binary ------------------------------------------------
-install_binary() {
-  step "Native binary"
+install_binary_archive_only() {
   if [ -z "$ASSET" ]; then
     warn "no prebuilt archive for $OS/$ARCH"
     info "build from source: cargo build --release -p sfoltire-gateway"
     info "or use option [1] (Docker Compose)"
     return 1
   fi
-  local tag tmp
+  local tag tmp dl_start
+  dl_start="$SECONDS"
   tag="$(latest_tag)" || { warn "could not read the latest release from GitHub"; return 1; }
   [ -n "$tag" ] || { warn "GitHub returned no release tag"; return 1; }
   ok "latest release: $tag"
   tmp="$(mktemp -d)"
-  info "downloading ${ASSET} (the sfoltire release binary)..."
+  info "downloading ${ASSET} (SHA-256 verified)..."
   fetch "https://github.com/${REPO}/releases/download/${tag}/${ASSET}" "$tmp/${ASSET}" \
     || { warn "download failed: $ASSET"; rm -rf "$tmp"; return 1; }
   fetch "https://github.com/${REPO}/releases/download/${tag}/SHA256SUMS.txt" "$tmp/SHA256SUMS.txt" \
@@ -1247,40 +1727,92 @@ install_binary() {
     || { rm -rf "$tmp"; return 1; }
   tar -xzf "$tmp/${ASSET}" -C "$tmp" \
     || { warn "could not extract $ASSET"; rm -rf "$tmp"; return 1; }
+  stop_running_gateway >/dev/null 2>&1 || true
   mkdir -p "$BIN_DIR"
   cp "$tmp/sfoltire" "$BIN_DIR/sfoltire" \
     || { warn "could not copy sfoltire to $BIN_DIR"; rm -rf "$tmp"; return 1; }
   chmod 0755 "$BIN_DIR/sfoltire"
   rm -rf "$tmp"
-  ok "installed $BIN_DIR/sfoltire"
+  ok "installed $BIN_DIR/sfoltire ($((SECONDS - dl_start))s)"
 
   case ":${PATH}:" in
     *":${BIN_DIR}:"*) ;;
     *) warn "$BIN_DIR is not on PATH; add this to your shell profile:"
        say "    export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
   esac
+  return 0
+}
 
+install_binary() {
+  local flow_start="$SECONDS"
+  step_n 1 4 "Download & verify sfoltire native binary"
+  install_binary_archive_only || return 1
+
+  step_n 2 4 "Configure .env & PostgreSQL 17 + pgvector"
   postgres_hints
 
-  if [ -n "$INPUT" ]; then
-    info "running: sfoltire init (config: $BIN_DIR/.env)"
-    # `sfoltire init` exits 0 also when the user cancels with q, so detect a
-    # completed wizard by whether .env was (re)written during the run.
-    local env_before env_after
-    env_before="$(env_stamp "$BIN_DIR/.env")"
-    ( cd "$BIN_DIR" && "$BIN_DIR/sfoltire" init <"$INPUT" ) || warn "init did not finish; re-run it later"
-    env_after="$(env_stamp "$BIN_DIR/.env")"
-    if [ -z "$env_after" ] || [ "$env_after" = "$env_before" ]; then
-      warn "init was canceled or did not finish; returning to the menu (.env unchanged)"
-      return 1
+  local run_init=1 init_rc=0
+  if [ -f "$BIN_DIR/.env" ]; then
+    if [ "$AUTO_FLOW" -eq 1 ]; then
+      run_init=0
+      ok "keeping existing $BIN_DIR/.env"
+    elif [ -n "$INPUT" ]; then
+      confirm "existing $BIN_DIR/.env found. Re-run sfoltire init wizard?" || init_rc=$?
+      case "$init_rc" in
+        0) run_init=1 ;;
+        2) return 0 ;;
+        *) run_init=0; ok "keeping existing $BIN_DIR/.env (skipped sfoltire init)" ;;
+      esac
     fi
-  else
-    info "no terminal available: run '$BIN_DIR/sfoltire init' when you have one"
+  fi
+
+  if [ "$run_init" -eq 1 ]; then
+    if [ "$AUTO_FLOW" -eq 1 ]; then
+      ensure_env_file "$BIN_DIR/.env"
+      local auto_up
+      choose_upstream_port || return 1
+      auto_up="http://127.0.0.1:${CHOSEN_UPSTREAM_PORT}/v1"
+      if [ -z "$(env_value_of "$BIN_DIR/.env" SFOLTIRE_UPSTREAM)" ]; then
+        set_env_value "$BIN_DIR/.env" SFOLTIRE_UPSTREAM "$auto_up" || true
+        ok "SFOLTIRE_UPSTREAM=$auto_up"
+      fi
+    elif [ -n "$INPUT" ]; then
+      info "running: sfoltire init (config: $BIN_DIR/.env)"
+      local env_before env_after
+      env_before="$(env_stamp "$BIN_DIR/.env")"
+      ( cd "$BIN_DIR" && "$BIN_DIR/sfoltire" init <"$INPUT" ) || warn "init did not finish; re-run it later"
+      env_after="$(env_stamp "$BIN_DIR/.env")"
+      if [ -z "$env_after" ] || [ "$env_after" = "$env_before" ]; then
+        warn "init was canceled or did not finish; returning to the menu (.env unchanged)"
+        return 1
+      fi
+    else
+      info "no terminal available: run '$BIN_DIR/sfoltire init' when you have one"
+    fi
   fi
 
   if ! db_ready "$BIN_DIR"; then
     info "no reachable PostgreSQL yet: setting up a local PostgreSQL 17 + pgvector (native)"
     setup_native_postgres || warn "local PostgreSQL setup did not finish; the Docker stack (menu [1]) or tools (menu [5]) can retry"
+  elif [ -f "$BIN_DIR/.env" ]; then
+    ( cd "$BIN_DIR" && "$BIN_DIR/sfoltire" migrate ) || warn "sfoltire migrate did not finish"
+  fi
+
+  step_n 3 4 "Harnesses & local embedder"
+  if [ "$AUTO_FLOW" -eq 1 ]; then
+    local harnesses
+    harnesses="$(harness_list)"
+    if [ -n "$harnesses" ] && [ -n "$INPUT" ]; then
+      local hrc=0
+      confirm_yes "connect detected coding harnesses ($harnesses) now?" || hrc=$?
+      if [ "$hrc" -eq 0 ]; then
+        "$BIN_DIR/sfoltire" integrate --all || warn "integrate did not finish"
+      fi
+    fi
+    step_n 4 4 "Start gateway & verify health"
+    start_gateway
+    render_ready_box "native" "$(env_value_of "$BIN_DIR/.env" SFOLTIRE_UPSTREAM)" "$((SECONDS - flow_start))"
+    return 0
   fi
 
   local step_no=0 rc=0
@@ -1309,6 +1841,7 @@ install_binary() {
       continue
     fi
 
+    step_n 4 4 "Start gateway"
     if ! db_ready "$BIN_DIR"; then
       warn "PostgreSQL is not reachable with the current DATABASE_URL"
       info "the Web UI stays red until the database is up (check $BIN_DIR/.env)"
@@ -1328,7 +1861,10 @@ install_binary() {
     confirm "start the gateway in the background and open the Web UI?" || rc=$?
     case "$rc" in
       2) step_no=1; continue ;;
-      0) start_gateway ;;
+      0)
+        start_gateway
+        render_ready_box "native" "$(env_value_of "$BIN_DIR/.env" SFOLTIRE_UPSTREAM)" "$((SECONDS - flow_start))"
+        ;;
     esac
     return 0
   done
@@ -1354,29 +1890,73 @@ start_gateway() {
   open_url "$WEB_UI"
 }
 
+CHOSEN_UPSTREAM_PORT="8080"
+choose_upstream_port() { # sets CHOSEN_UPSTREAM_PORT without subshell stdout capture
+  local ports count first
+  ports="$(llm_ports)"
+  first="$(printf '%s' "$ports" | awk '{print $1}')"
+  count="$(printf '%s' "$ports" | wc -w | tr -d '[:space:]')"
+  CHOSEN_UPSTREAM_PORT="${first:-8080}"
+  if [ "${count:-0}" -gt 1 ] && [ -n "$INPUT" ]; then
+    info "multiple local LLM ports detected (${ports}) — pick primary SFOLTIRE_UPSTREAM:"
+    ask "  primary LLM port [${first}] (b=back): " "$first"
+    if nav_back_or_quit; then return 1; fi
+    case "$REPLY" in
+      ''|*[!0-9]*) CHOSEN_UPSTREAM_PORT="$first" ;;
+      *)           CHOSEN_UPSTREAM_PORT="$REPLY" ;;
+    esac
+  fi
+  return 0
+}
+
 # -- Docker Compose stack -----------------------------------------------
 install_docker_stack() {
-  step "Docker Compose stack"
-  if ! have docker; then
-    docker_missing_menu || return 1
+  local flow_start="$SECONDS"
+  step_n 1 4 "Verify Docker Engine & Compose v2"
+  if [ "$PREFLIGHT_DISK_STATE" = "low" ] && [ -n "$INPUT" ]; then
+    local drc=0
+    confirm "less than 2.0 GB free disk space detected. Continue anyway?" || drc=$?
+    [ "$drc" -eq 0 ] || return 1
   fi
-  # CLI present does not mean the engine is up: never reach compose without it.
+  if ! have docker; then
+    if [ "$AUTO_FLOW" -eq 1 ] && [ "$OS" = "linux" ]; then
+      info "Docker not installed yet; installing distro Docker Engine + Compose v2..."
+      install_docker_engine || return 1
+      record_external_tool docker "$(tool_label docker)"
+    else
+      docker_missing_menu || return 1
+    fi
+  fi
+  # CLI present does not mean the engine is up or socket is accessible.
   ensure_docker_daemon || return 1
-  if ! docker compose version >/dev/null 2>&1; then
-    warn "the Docker Compose plugin is missing (docker compose version failed)"
-    local rc=0
-    confirm "install the Compose plugin now?" || rc=$?
-    case "$rc" in
-      2) return 1 ;;
-      0) install_compose_plugin || true ;;
-    esac
-    if ! docker compose version >/dev/null 2>&1; then
+  if ! run_docker compose version >/dev/null 2>&1; then
+    warn "Docker Compose v2 plugin is missing (docker compose version failed)"
+    local crc=0
+    if [ "$AUTO_FLOW" -ne 1 ]; then
+      confirm_yes "install Docker Compose v2 now?" || crc=$?
+      case "$crc" in
+        2) return 1 ;;
+        0) install_compose_plugin || true ;;
+      esac
+    else
+      install_compose_plugin || true
+    fi
+    if ! run_docker compose version >/dev/null 2>&1; then
       warn "docker compose is still unavailable"
       info "install it manually: $COMPOSE_URL"
       return 1
     fi
   fi
+  ok "Docker + Compose v2 ready"
 
+  if port_open 127.0.0.1 5433 && [ ! -f "$DATA_DIR/docker-compose.yml" ] && [ -n "$INPUT" ]; then
+    local prc=0
+    warn "port 127.0.0.1:5433 is already in use by an existing PostgreSQL server"
+    confirm "continue launching the Docker stack on :5433 anyway?" || prc=$?
+    [ "$prc" -eq 0 ] || return 1
+  fi
+
+  step_n 2 4 "Prepare Compose manifest & .env in $DATA_DIR"
   mkdir -p "$DATA_DIR"
   fetch_with_backup "$RAW/docker-compose.yml" "$DATA_DIR/docker-compose.yml" \
     || { warn "could not download docker-compose.yml"; return 1; }
@@ -1384,51 +1964,78 @@ install_docker_stack() {
   fetch_with_backup "$RAW/docker/init.sql" "$DATA_DIR/docker/init.sql" \
     || { warn "could not download docker/init.sql"; return 1; }
   ok "saved $DATA_DIR/docker-compose.yml (+ docker/init.sql)"
+  local env_preexisting=0
   if [ -f "$DATA_DIR/.env" ]; then
-    warn "$DATA_DIR/.env already exists; keeping it (edit it manually if needed)"
+    env_preexisting=1
+    warn "$DATA_DIR/.env already exists; preserving your existing configuration"
   else
     fetch "$RAW/.env.example" "$DATA_DIR/.env" \
       || { warn "could not download .env.example"; return 1; }
     ok "saved $DATA_DIR/.env"
   fi
 
-  local port suggestion rc=0 step_no=0
-  suggestion=""
-  port="$(llm_ports | awk '{print $1}')"
-  if [ -n "$port" ]; then suggestion="http://host.docker.internal:${port}/v1"; fi
+  step_n 3 4 "Configure upstream LLM"
+  local port suggestion rc=0 step_no=0 chosen_upstream=""
+  choose_upstream_port || return 1
+  port="$CHOSEN_UPSTREAM_PORT"
+  suggestion="http://host.docker.internal:${port}/v1"
 
-  while :; do
-    if [ "$step_no" -eq 0 ]; then
-      ask "SFOLTIRE_UPSTREAM [${suggestion:-http://host.docker.internal:8080/v1}] (b=back): " "${suggestion:-http://host.docker.internal:8080/v1}"
-      if nav_back_or_quit; then return 0; fi
-      if [ -n "$REPLY" ]; then
-        if set_env_value "$DATA_DIR/.env" SFOLTIRE_UPSTREAM "$REPLY"; then
-          ok "SFOLTIRE_UPSTREAM=$REPLY (backup: .env.bak)"
-        else
-          warn "could not update $DATA_DIR/.env"
+  if [ "$AUTO_FLOW" -eq 1 ]; then
+    if [ "$env_preexisting" -eq 1 ]; then
+      chosen_upstream="$(env_value_of "$DATA_DIR/.env" SFOLTIRE_UPSTREAM)"
+      if [ -n "$INPUT" ]; then
+        ask "keep existing SFOLTIRE_UPSTREAM [${chosen_upstream:-$suggestion}] (Enter = keep, or paste new URL): " "${chosen_upstream:-$suggestion}"
+        if nav_back_or_quit; then return 0; fi
+        if [ -n "$REPLY" ] && [ "$REPLY" != "$chosen_upstream" ]; then
+          set_env_value "$DATA_DIR/.env" SFOLTIRE_UPSTREAM "$REPLY" && ok "SFOLTIRE_UPSTREAM=$REPLY (backup: .env.bak)"
+          chosen_upstream="$REPLY"
         fi
       fi
-      step_no=1
-      continue
+    else
+      if set_env_value "$DATA_DIR/.env" SFOLTIRE_UPSTREAM "$suggestion"; then
+        ok "SFOLTIRE_UPSTREAM=$suggestion"
+        chosen_upstream="$suggestion"
+      fi
     fi
+  else
+    while :; do
+      if [ "$step_no" -eq 0 ]; then
+        ask "SFOLTIRE_UPSTREAM [${suggestion}] (b=back): " "${suggestion}"
+        if nav_back_or_quit; then return 0; fi
+        if [ -n "$REPLY" ]; then
+          if set_env_value "$DATA_DIR/.env" SFOLTIRE_UPSTREAM "$REPLY"; then
+            ok "SFOLTIRE_UPSTREAM=$REPLY (backup: .env.bak)"
+            chosen_upstream="$REPLY"
+          else
+            warn "could not update $DATA_DIR/.env"
+          fi
+        fi
+        step_no=1
+        continue
+      fi
 
-    rc=0
-    confirm "start the gateway in External Monitor mode (no local Postgres)?" || rc=$?
-    case "$rc" in
-      2) step_no=0; continue ;;
-      0) start_gateway ;;
-    esac
-    break
-  done
+      rc=0
+      confirm "start the gateway in External Monitor mode (no local Postgres)?" || rc=$?
+      case "$rc" in
+        2) step_no=0; continue ;;
+        0) start_gateway ;;
+      esac
+      break
+    done
+  fi
 
+  step_n 4 4 "Pull images & launch stack"
   info "pulling images (first boot downloads ~373 MB of Harrier-0.6B ONNX weights)"
-  ( cd "$DATA_DIR" && docker compose up -d ) || { warn "docker compose failed"; return 1; }
+  ( cd "$DATA_DIR" && run_docker compose up -d ) || { warn "docker compose failed"; return 1; }
   if wait_for_port 127.0.0.1 5433 30; then
-    ok "PostgreSQL is listening on :5433"
+    ok "PostgreSQL 17 + pgvector listening on :5433"
   else
     warn "PostgreSQL is not listening on :5433 yet; check: docker compose ps"
   fi
-  ok "stack is up: $WEB_UI"
+  if wait_for_port 127.0.0.1 8083 20; then
+    ok "sfoltire gateway listening on :8083"
+  fi
+  render_ready_box "Docker Compose" "${chosen_upstream:-$(env_value_of "$DATA_DIR/.env" SFOLTIRE_UPSTREAM)}" "$((SECONDS - flow_start))"
   open_url "$WEB_UI"
 }
 
@@ -1460,6 +2067,7 @@ tool_present() {
       [ -d "/Applications/LM Studio.app" ] || have lms || [ -d "$HOME/.lmstudio" ]
       ;;
     postgres)
+      ensure_macos_pg17_path
       have psql || return 1
       grep -q 'PostgreSQL) 17\.' <<<"$(psql --version 2>/dev/null)"
       ;;
@@ -1686,12 +2294,12 @@ update_sfoltire() {
   fi
 
   if [ "$has_docker" -eq 1 ]; then
-    if have docker && docker_daemon_ok; then
+    if have docker && ensure_docker_daemon; then
       info "updating Docker Compose stack in $DATA_DIR (preserving .env)"
       fetch_with_backup "$RAW/docker-compose.yml" "$DATA_DIR/docker-compose.yml"         || { warn "could not download docker-compose.yml"; return 1; }
       mkdir -p "$DATA_DIR/docker"
       fetch_with_backup "$RAW/docker/init.sql" "$DATA_DIR/docker/init.sql"         || { warn "could not download docker/init.sql"; return 1; }
-      ( cd "$DATA_DIR" && docker compose pull && docker compose up -d )         || { warn "docker compose update failed"; return 1; }
+      ( cd "$DATA_DIR" && run_docker compose pull && run_docker compose up -d )         || { warn "docker compose update failed"; return 1; }
       ok "Docker stack updated (.env preserved)"
       updated=1
     else
@@ -1702,26 +2310,131 @@ update_sfoltire() {
   [ "$updated" -eq 1 ]
 }
 
+install_usage() {
+  cat <<'EOF'
+Usage: install.sh [--auto] [--manual] [--update] [--help]
+
+  (default)  Smart 1-Enter prompt: press Enter for recommended setup, or m for full menu
+  --auto     Install & launch the recommended path automatically (non-interactive safe)
+  --manual   Open the full numbered menu directly
+  --update   Upgrade an existing binary / Docker Compose stack in place (.env preserved)
+  --help     Show this help
+EOF
+}
+
+parse_install_mode() { # parse_install_mode "$@" -> auto | manual | update | help | prompt | invalid:<arg>
+  local mode="${SFOLTIRE_INSTALL_MODE:-prompt}"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --auto|-y|--yes) mode="auto" ;;
+      --manual|-m)     mode="manual" ;;
+      --update)        mode="update" ;;
+      --help|-h)       mode="help" ;;
+      *)               printf 'invalid:%s' "$1"; return 1 ;;
+    esac
+    shift
+  done
+  case "$mode" in
+    auto|manual|update|help|prompt) printf '%s' "$mode"; return 0 ;;
+    *) printf 'invalid:%s' "$mode"; return 1 ;;
+  esac
+}
+
+run_recommended_auto() {
+  local action="$1" prev_auto="$AUTO_FLOW" rc=0
+  AUTO_FLOW=1
+  case "$action" in
+    native) install_binary || rc=$? ;;
+    *)      install_docker_stack || rc=$? ;;
+  esac
+  AUTO_FLOW="$prev_auto"
+  return "$rc"
+}
+
 # -- main -----------------------------------------------------------------
 main() {
+  local mode="" rec="" rec_desc=""
+  mode="$(parse_install_mode "$@")" || {
+    warn "unknown option: ${mode#invalid:}"
+    install_usage >&2
+    return 2
+  }
+  if [ "$mode" = "help" ]; then
+    install_usage
+    return 0
+  fi
+
   detect_platform
-  if [ "${1:-}" = "--update" ]; then
+  if [ "$mode" = "update" ]; then
+    init_ui_theme
     update_sfoltire
     return $?
   fi
+
   header
+  rec="$(recommend_install_action)"
+  if [ "$rec" = "native" ]; then
+    if [ "$OS" = "macos" ]; then
+      rec_desc="Full Native macOS Stack (sfoltire + Homebrew PostgreSQL 17 + pgvector v0.8.7)"
+    else
+      rec_desc="Native Binary + Local PostgreSQL 17 (~/.local/bin/sfoltire)"
+    fi
+  else
+    rec_desc="Full Docker Stack (PostgreSQL 17 + pgvector + Harrier-0.6B embedder + Web UI)"
+  fi
+
+  if [ "$mode" = "auto" ]; then
+    INPUT=""
+    run_recommended_auto "$rec"
+    return $?
+  fi
+
   if [ -z "$INPUT" ]; then
     say ""
     info "non-interactive stdin: nothing to ask. Re-run in a terminal, or use:"
-    info "  bash install.sh            (interactive menu)"
+    info "  bash install.sh --auto     (automatic recommended install)"
+    info "  bash install.sh --manual   (full interactive menu)"
     info "  bash install.sh --update   (upgrade installed binary / Docker stack)"
-    info "  sfoltire init / sfoltire integrate --all   (after installing the binary)"
     return 0
   fi
+
+  if [ "$mode" = "prompt" ]; then
+    say ""
+    printf '  %sRecommended for this system:%s\n' "$C_BOLD" "$C_RST"
+    printf '    %s->%s %s%s%s\n' "$C_TEAL" "$C_RST" "$C_TEAL" "$rec_desc" "$C_RST"
+    say ""
+    ask "  Press [Enter] to install & launch, [m] for full menu, [u] to uninstall, [q] to quit: " "auto"
+    case "$NAV" in
+      quit) return 0 ;;
+    esac
+    case "$(lower "$REPLY")" in
+      ""|auto|a|y|yes)
+        run_recommended_auto "$rec" || warn "automatic install did not finish (re-run with --manual for full options)"
+        return 0
+        ;;
+      u|uninstall)
+        uninstall_sfoltire || warn "uninstall did not finish"
+        return 0
+        ;;
+      m|menu|manual)
+        ;;
+      1) install_docker_stack || warn "option 1 did not finish"; return 0 ;;
+      2) install_binary || warn "option 2 did not finish"; return 0 ;;
+      3) integrate_only || warn "option 3 did not finish"; return 0 ;;
+      4) install_embedder || warn "option 4 did not finish"; return 0 ;;
+      5) install_missing_tools || warn "option 5 did not finish"; return 0 ;;
+      6) update_sfoltire || warn "option 6 did not finish"; return 0 ;;
+      0) return 0 ;;
+      *)
+        info "opening full menu..."
+        ;;
+    esac
+  fi
+
   while :; do
     say ""
-    say "  1) Full Docker stack (recommended - includes PostgreSQL 17 + pgvector + embedder + tray monitor)"
-    say "  2) Native binary + tray only (requires existing local or LAN PostgreSQL 17 + pgvector)"
+    say "  1) Full Docker stack (recommended - includes PostgreSQL 17 + pgvector + embedder + Web UI)"
+    say "  2) Native binary (~/.local/bin/sfoltire + local or LAN PostgreSQL 17 + pgvector)"
     say "  3) Connect coding harnesses only (MCP + Agent Skill)"
     say "  4) Local embedder (llama.cpp + embedding model picker)"
     say "  5) Install Optional Tools (LLM runtime - pick one, FFmpeg, Docker, PostgreSQL)"

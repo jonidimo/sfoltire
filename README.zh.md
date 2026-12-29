@@ -4,9 +4,20 @@
 
 [![CI](https://github.com/jonidimo/sfoltire/actions/workflows/ci.yml/badge.svg)](https://github.com/jonidimo/sfoltire/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/jonidimo/sfoltire)](https://github.com/jonidimo/sfoltire/releases) [![许可证](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](LICENSE) ![rustls, zero OpenSSL](https://img.shields.io/badge/Rust-rustls%20%C2%B7%20zero--OpenSSL-orange?logo=rust) [![Benchmark Dossier](https://img.shields.io/badge/Benchmark%20Dossier-interactive-blue)](https://jonidimo.github.io/sfoltire/)
 
-基于 Rust + PostgreSQL 17（`pgvector`）的 100% 离线**上下文网关（Context Gateway）**、**四路混合 RAG** 与 **双时态真相账本 v2.1**。在单张消费级 GPU（如 RTX 3090 24 GB）上，当 KV 缓存上限（`106K–131K` tokens）本会触发 `HTTP 400 context_length_exceeded` 时，仍能让长时自主编码与多模态智能体会话稳定运行。
+把本地大模型的上下文窗口想象成一张**小书桌**：当长时编码对话、文件读取与工具输出不断堆积（24 GB 显卡通常在 `106K–131K` tokens 封顶），书桌就会溢出并以 `HTTP 400 context_length_exceeded` 崩溃。
 
-**快速开始：** `docker compose up -d`（Linux/macOS）· `irm https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.ps1 | iex`（Windows）— 然后打开 `http://localhost:8083`。
+**sfoltire** 透明地位于 **你的 AI 应用 → `sfoltire (:8083)` → 你的本地 AI** 之间，配合本地 PostgreSQL 17 **档案柜**与轻量化本地**嵌入模型（embedder）**。随着会话增长，它会自动将早期回合整理归档并在桌面留下精简索引卡，按需精准取回原始代码行或已验证事实，让数小时的自主编码始终轻快——100% 离线运行。
+
+**一行命令安装（按一次 `Enter` 自动安装并启动，或按 `m` 打开完整菜单）：**
+- **Linux / macOS：**
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.sh | bash
+  ```
+- **Windows（PowerShell — 免 Docker、免管理员权限）：**
+  ```powershell
+  irm https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.ps1 | iex
+  ```
+随后打开 `http://127.0.0.1:8083`，并将 `http://127.0.0.1:8083/v1` 填入你的 AI 客户端。
 
 <p align="center"><img src="docs/assets/benchmarks-hero.svg" alt="sfoltire v0.2.0：B5 溢出存活 8/8 vs 0/8 及 B2 峰值上下文缩减" width="900"></p>
 <p align="center"><img src="docs/assets/benchmarks-retrieval-counting.svg" alt="sfoltire v0.2.0：B6 检索递进至 R@5 1.000 及 OOLONG 精确计数 30/30 vs 0/30" width="900"></p>
@@ -14,7 +25,7 @@
 
 **零手动数据库配置：**
 - **Windows：** 一键安装脚本内置用户态便携版 **PostgreSQL 17 + 预编译 `pgvector`**（无需 Docker、无需管理员权限；由托盘程序像嵌入式数据库一样自动启停）。
-- **Linux / macOS：** 运行 `docker compose up -d`（自动拉起网关、PostgreSQL 17 + `pgvector` 以及轻量化多架构 `Harrier-OSS-0.6B` ONNX INT8 嵌入服务，权重仅约 373 MB，对比 `bge-m3` TEI 约 2.3 GB）。
+- **Linux / macOS：** 一键安装脚本自动部署预构建 Docker Compose 栈（网关、PostgreSQL 17 + `pgvector` 及约 373 MB 的多架构 `Harrier-OSS-0.6B` ONNX INT8 嵌入服务，自动处理全新 Ubuntu 的 Docker socket 权限与 Compose v2），或部署 `~/.local/bin/sfoltire` 原生二进制 + 本地 PostgreSQL 17（`apt`/`dnf`/`pacman` 或 macOS Homebrew）。如需手动 `git clone` + Docker Compose，请见下方[快速开始](#快速开始零手动数据库配置)。
 
 <details>
 <summary><strong>为什么选择 PostgreSQL 17 而不是 SQLite？</strong></summary>
@@ -58,7 +69,7 @@
 
 *\*如实披露：在 Qwen4 `RULER`（`99.5%` vs `99.5%`）与 `LongMemEval`（`3/5` vs `4/5`，正则启发式评估，1 例在 `max_tokens=500` 触发 `finish_reason: "length"`）中，`direct` 紧接在 `sfoltire` 之前运行并预热了 TabbyAPI 前缀缓存。在无工具执行闭环的合成单次 `B1/B2` 中，`xhigh` 偶发输出 `tool_calls` 而非最终代码（Qwen4 `B1 xhigh sfoltire` `0/8`；Qwen4 `B2 xhigh` 重测 EOQ 首次 `1/8` → 重试 `8/8`）；Qwen3.8 `B2 xhigh sfoltire` 提前停止（`0/8`，输出 `758` tokens），`low` 通过 `8/8`。详见 [`docs/index.html`](docs/index.html)。*
 
-### 👉 [**打开交互式基准报告**](https://jonidimo.github.io/sfoltire/) — 四语（`ES`/`EN`/`ZH`）、深色/浅色、无外部 CDN
+### 👉 [**打开交互式基准报告**](https://jonidimo.github.io/sfoltire/) — 四语（`ES`/`EN`/`PT`/`ZH`）、深色/浅色、无外部 CDN
 
 ## `v0.2.0` 主要更新
 
@@ -72,25 +83,22 @@
 
 ## 快速开始（零手动数据库配置）
 
-**Windows 10 / 11 / LTSC（PowerShell）** — 自动探测 Docker/WSL、PostgreSQL、本地 LLM 端口与编码工具，校验 SHA-256，提供编号菜单（**[1] 完整原生安装**：便携版 PG17 + 预编译 `pgvector`，免 Docker 免管理员；**[2] 完整 Docker 栈**；二进制 + 托盘、工具集成、嵌入器选择、旧版 Windows WSL2 + Docker Engine 辅助及 **[u] 卸载**）：
-
-```powershell
-irm https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.ps1 | iex
-```
-
-**Linux / macOS** — 同样提供交互式菜单（Docker 栈、`~/.local/bin` 原生二进制、工具集成与卸载）：
+**Linux / macOS（一键回车智能安装器）** — 自动执行环境预检（系统/架构、内存/可用磁盘、Docker socket 权限/Compose v2、PostgreSQL 17、本地 LLM 端口与编码工具），校验 SHA-256 并高亮推荐方案。按一次 **`Enter`** 即可自动安装并启动（非交互模式支持 `--auto`），或按 **`m`**（`--manual`）进入完整菜单（Docker 栈、`~/.local/bin` 原生二进制 + `apt`/`dnf`/`pacman` 或 Homebrew `postgresql@17` + `pgvector` —— 另见 [`packaging/macos/sfoltire.rb`](packaging/macos/sfoltire.rb) —— 工具集成、本地嵌入器选择、升级与 **`[u]` 卸载**）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.sh | bash
 ```
 
-**Docker Compose（任意平台，直接拉取 `ghcr.io` 预构建镜像）：**
+**Windows 10 / 11 / LTSC（PowerShell，一键回车智能安装器）** — 校验 SHA-256 并默认推荐**完整原生安装**（`%LOCALAPPDATA%\Programs\sfoltire` 便携版 PG17 + 预编译 `pgvector` + 原生系统托盘，免 Docker 免管理员）。按一次 **`Enter`** 自动安装并启动（非交互模式支持 `-Auto`），或按 **`m`**（`-Manual`）打开完整菜单（完整原生、完整 Docker 栈、二进制 + 托盘升级、本地嵌入器选择、工具集成、旧版 Windows WSL2 + Docker Engine 辅助及 **`[u]` 卸载**）：
+
+```powershell
+irm https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.ps1 | iex
+```
+
+**手动 Docker Compose（任意平台，直接拉取 `ghcr.io` 预构建镜像）：**
 
 ```bash
-git clone https://github.com/jonidimo/sfoltire.git
-cd sfoltire
-cp .env.example .env   # 将 SFOLTIRE_UPSTREAM 指向你的本地 LLM
-docker compose up -d
+git clone https://github.com/jonidimo/sfoltire.git && cd sfoltire && cp .env.example .env && docker compose up -d
 ```
 
 打开 `http://localhost:8083`（网页界面），并将编码智能体指向：

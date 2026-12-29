@@ -4,9 +4,20 @@
 
 [![CI](https://github.com/jonidimo/sfoltire/actions/workflows/ci.yml/badge.svg)](https://github.com/jonidimo/sfoltire/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/jonidimo/sfoltire)](https://github.com/jonidimo/sfoltire/releases) [![Licencia](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](LICENSE) ![rustls, zero OpenSSL](https://img.shields.io/badge/Rust-rustls%20%C2%B7%20zero--OpenSSL-orange?logo=rust) [![Benchmark Dossier](https://img.shields.io/badge/Benchmark%20Dossier-interactive-blue)](https://jonidimo.github.io/sfoltire/)
 
-**Context Gateway** 100% offline en Rust, **RAG híbrido de 4 patas** y **Libro de Verdad Bitemporal v2.1** sobre PostgreSQL 17 (`pgvector`). Mantiene vivas sesiones largas de agentes autónomos de código y multimodales en una sola GPU de consumo (p. ej. RTX 3090, 24 GB) donde los límites del KV-cache (`106K–131K` tokens) suelen terminar en `HTTP 400 context_length_exceeded`.
+Pensá en la ventana de contexto de tu IA local como un **escritorio chico**: cuando se acumulan chats largos de código, lecturas de archivos y salidas de herramientas (`106K–131K` tokens en una GPU de 24 GB), el escritorio se desborda y la sesión muere con `HTTP 400 context_length_exceeded`.
 
-**Inicio rápido:** `docker compose up -d` (Linux/macOS) · `irm https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.ps1 | iex` (Windows) — luego abrí `http://localhost:8083`.
+**sfoltire** se ubica de forma transparente entre **Tu App de IA → `sfoltire (:8083)` → Tu IA Local**, junto a un **archivador** local en PostgreSQL 17 y un **embedder** liviano local. A medida que crece la sesión, archiva los turnos viejos dejando fichas índice compactas, recupera líneas exactas o hechos verificados bajo demanda y mantiene liviano el escritorio activo durante horas — 100% offline.
+
+**Instalación en 1 línea (pulsá `Enter` una vez para instalar y lanzar automáticamente, o `m` para el menú completo):**
+- **Linux / macOS:**
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.sh | bash
+  ```
+- **Windows (PowerShell — sin Docker ni permisos de Administrador):**
+  ```powershell
+  irm https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.ps1 | iex
+  ```
+Luego abrí `http://127.0.0.1:8083` y pegá `http://127.0.0.1:8083/v1` en tu cliente de IA.
 
 <p align="center"><img src="docs/assets/benchmarks-hero.svg" alt="sfoltire v0.2.0: supervivencia a desborde B5 8/8 vs 0/8 y reducción de pico B2" width="900"></p>
 <p align="center"><img src="docs/assets/benchmarks-retrieval-counting.svg" alt="sfoltire v0.2.0: progresión de recuperación B6 hasta R@5 1.000 y conteo exacto OOLONG 30/30 vs 0/30" width="900"></p>
@@ -14,7 +25,7 @@
 
 **Cero configuración manual de base de datos:**
 - **Windows:** el instalador de 1 línea incluye un **PostgreSQL 17 portable + `pgvector` precompilado** en espacio de usuario (sin Docker, sin privilegios de Administrador; la app de bandeja lo inicia y detiene limpiamente como una BD embebida).
-- **Linux / macOS:** ejecutá `docker compose up -d` (levanta el gateway, PostgreSQL 17 + `pgvector` y el embedder liviano multi-arch `Harrier-OSS-0.6B` ONNX INT8, ~373 MB de pesos frente a ~2.3 GB de `bge-m3` TEI).
+- **Linux / macOS:** el instalador de 1 línea configura el stack precompilado de Docker Compose (gateway, PostgreSQL 17 + `pgvector` y el embedder multi-arch `Harrier-OSS-0.6B` ONNX INT8 de ~373 MB, resolviendo permisos de socket Docker en Ubuntu fresco y Compose v2 automáticamente) o el binario nativo en `~/.local/bin/sfoltire` + PostgreSQL 17 local (`apt`/`dnf`/`pacman` o Homebrew en macOS). Para `git clone` + Docker Compose manual, mirá [Inicio rápido](#inicio-rápido-cero-configuración-manual-de-bd) más abajo.
 
 <details>
 <summary><strong>¿Por qué PostgreSQL 17 en lugar de SQLite?</strong></summary>
@@ -72,25 +83,22 @@ Medido en una RTX 3090 (24 GB) con **Qwen4-35B-A3B** (TabbyAPI EXL3, `131,072` c
 
 ## Inicio rápido (cero configuración manual de BD)
 
-**Windows 10 / 11 / LTSC (PowerShell)** — detecta Docker/WSL, PostgreSQL, puertos LLM y harnesses, verifica SHA-256 y muestra menú numerado (**[1] Instalación Nativa Completa** — PostgreSQL 17 portable + `pgvector` precompilado bajo `%LOCALAPPDATA%\Programs\sfoltire`, sin Docker ni Administrador; **[2] Stack Docker completo**; binario + bandeja, integración de harnesses, selector de embedder, helper WSL2 + Docker Engine en builds antiguos y **[u] Desinstalar**):
-
-```powershell
-irm https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.ps1 | iex
-```
-
-**Linux / macOS** — mismo menú interactivo (Docker Compose, binario en `~/.local/bin`, integración de harnesses, desinstalación):
+**Linux / macOS (instalador inteligente de 1 Enter)** — ejecuta chequeos previos (OS/arch, RAM/disco, socket de Docker/Compose v2, PostgreSQL 17, puertos de LLMs locales y harnesses), verifica SHA-256 y resalta la ruta recomendada. Pulsá **`Enter`** para instalar y lanzar automáticamente (`--auto` en modo no interactivo), o **`m`** (`--manual`) para abrir el menú completo (stack Docker, binario nativo `~/.local/bin` + `apt`/`dnf`/`pacman` o Homebrew `postgresql@17` + `pgvector` — ver también [`packaging/macos/sfoltire.rb`](packaging/macos/sfoltire.rb) — integración de harnesses, selector de embedder, actualización y **`[u]` Desinstalar**):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.sh | bash
 ```
 
-**Docker Compose (cualquier OS, baja imágenes precompiladas de `ghcr.io`):**
+**Windows 10 / 11 / LTSC (PowerShell, instalador inteligente de 1 Enter)** — verifica SHA-256 y recomienda **Instalación Nativa Completa** (PostgreSQL 17 portable + `pgvector` precompilado bajo `%LOCALAPPDATA%\Programs\sfoltire` + bandeja nativa, sin Docker ni Administrador). Pulsá **`Enter`** para instalar y lanzar automáticamente (`-Auto` no interactivo), o **`m`** (`-Manual`) para el menú completo (Nativa Completa, Stack Docker, actualización de binario + bandeja, selector de embedder, integración de harnesses, helper WSL2 + Docker Engine en builds antiguos y **`[u]` Desinstalar**):
+
+```powershell
+irm https://raw.githubusercontent.com/jonidimo/sfoltire/main/scripts/install.ps1 | iex
+```
+
+**Docker Compose manual (cualquier OS, baja imágenes precompiladas de `ghcr.io`):**
 
 ```bash
-git clone https://github.com/jonidimo/sfoltire.git
-cd sfoltire
-cp .env.example .env   # configurá SFOLTIRE_UPSTREAM con tu LLM local
-docker compose up -d
+git clone https://github.com/jonidimo/sfoltire.git && cd sfoltire && cp .env.example .env && docker compose up -d
 ```
 
 Abrí `http://localhost:8083` (interfaz web) y apuntá tus agentes a:
