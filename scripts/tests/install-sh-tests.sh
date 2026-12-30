@@ -244,6 +244,66 @@ PKG_PLUGIN="$( (
   && check "resolve_apt_compose_package falls back to docker-compose-plugin" ok \
   || check "resolve_apt_compose_package falls back to docker-compose-plugin" fail
 
+# Debian 13 (trixie): ships Compose v2 as `docker-compose` (2.26.x+) -> accepted
+PKG_DEBIAN13="$( (
+  have() { [ "$1" = "apt-cache" ]; }
+  apt-cache() {
+    if [ "${1:-}" = "policy" ] && [ "${2:-}" = "docker-compose" ]; then
+      printf 'docker-compose:\n  Installed: (none)\n  Candidate: 2.26.1+ds1-4\n'
+    fi
+  }
+  resolve_apt_compose_package
+) )"
+[ "$PKG_DEBIAN13" = "docker-compose" ] \
+  && check "resolve_apt_compose_package accepts docker-compose >= 2 on Debian 13 (trixie)" ok \
+  || check "resolve_apt_compose_package accepts docker-compose >= 2 on Debian 13 (trixie)" fail
+
+# Debian 12 (bookworm): ships legacy Compose v1 as `docker-compose` (1.29.2-3) -> rejected (empty, triggers Docker CE repo)
+PKG_DEBIAN12="$( (
+  have() { [ "$1" = "apt-cache" ]; }
+  apt-cache() {
+    if [ "${1:-}" = "policy" ] && [ "${2:-}" = "docker-compose" ]; then
+      printf 'docker-compose:\n  Installed: (none)\n  Candidate: 1.29.2-3\n'
+    fi
+  }
+  resolve_apt_compose_package || true
+) )"
+[ -z "$PKG_DEBIAN12" ] \
+  && check "resolve_apt_compose_package rejects legacy docker-compose v1 (1.29.x) on Debian 12" ok \
+  || check "resolve_apt_compose_package rejects legacy docker-compose v1 (1.29.x) on Debian 12" fail
+
+# version_major_ge_2 handles Debian epochs and rejects v1
+version_major_ge_2 "2.26.1+ds1-4" \
+  && version_major_ge_2 "1:2.24.0-1" \
+  && ! version_major_ge_2 "1.29.2-3" \
+  && ! version_major_ge_2 "(none)" \
+  && check "version_major_ge_2 handles v2, epochs, v1, and (none)" ok \
+  || check "version_major_ge_2 handles v2, epochs, v1, and (none)" fail
+
+# Docker CE APT repo mapping & PGDG codename mapping (Debian, Ubuntu, Linux Mint)
+[ "$(docker_ce_apt_repo_spec debian trixie '')" = "debian|trixie" ] \
+  && [ "$(docker_ce_apt_repo_spec debian bookworm '')" = "debian|bookworm" ] \
+  && [ "$(docker_ce_apt_repo_spec ubuntu noble '')" = "ubuntu|noble" ] \
+  && [ "$(docker_ce_apt_repo_spec linuxmint wilma noble)" = "ubuntu|noble" ] \
+  && [ "$(pgdg_apt_codename linuxmint wilma noble)" = "noble" ] \
+  && check "docker_ce_apt_repo_spec and pgdg_apt_codename map Debian/Ubuntu/Mint cleanly" ok \
+  || check "docker_ce_apt_repo_spec and pgdg_apt_codename map Debian/Ubuntu/Mint cleanly" fail
+
+# docker_compose_v2_standalone_ok accepts v2 standalone and rejects legacy v1
+STANDALONE_V2_OK="$( (
+  have() { [ "$1" = "docker-compose" ]; }
+  docker-compose() { printf 'Docker Compose version 2.26.1\n'; }
+  docker_compose_v2_standalone_ok && printf 'yes' || printf 'no'
+) )"
+STANDALONE_V1_OK="$( (
+  have() { [ "$1" = "docker-compose" ]; }
+  docker-compose() { printf 'docker-compose version 1.29.2, build unknown\n'; }
+  docker_compose_v2_standalone_ok && printf 'yes' || printf 'no'
+) )"
+[ "$STANDALONE_V2_OK" = "yes" ] && [ "$STANDALONE_V1_OK" = "no" ] \
+  && check "docker_compose_v2_standalone_ok accepts v2 and rejects legacy v1" ok \
+  || check "docker_compose_v2_standalone_ok accepts v2 and rejects legacy v1" fail
+
 # Low disk-space warning & RAM advisory thresholds
 [ "$(check_disk_space_mb 1536 2048)" = "low" ] \
   && check "check_disk_space_mb flags < 2 GB as low" ok \
@@ -277,6 +337,67 @@ PKG_PLUGIN="$( (
 [ "$(parse_install_mode --update)" = "update" ] \
   && check "parse_install_mode recognizes --update" ok \
   || check "parse_install_mode recognizes --update" fail
+[ "$(parse_install_mode --docker)" = "docker" ] \
+  && check "parse_install_mode recognizes --docker" ok \
+  || check "parse_install_mode recognizes --docker" fail
+[ "$(parse_install_mode --native)" = "native" ] \
+  && check "parse_install_mode recognizes --native" ok \
+  || check "parse_install_mode recognizes --native" fail
+
+# trim works with both argument and stdin pipe (and never strips trailing 'r' on BSD sed)
+[ "$(trim "$(printf '  docker\r')")" = "docker" ] \
+  && [ "$(printf '  1 \r\n' | trim)" = "1" ] \
+  && check "trim supports both argument and piped stdin cleanly" ok \
+  || check "trim supports both argument and piped stdin cleanly" fail
+
+# setup_native_postgres runs CREATE EXTENSION via pg_admin_psql (superuser) and migrates with INPUT=""
+NATIVE_PG_LOG="$( (
+  PG_MOCK_ROOT="$TMP_HOME/native-pg-test"
+  BIN_DIR="$PG_MOCK_ROOT/bin"
+  DATA_DIR="$PG_MOCK_ROOT/data"
+  mkdir -p "$BIN_DIR" "$DATA_DIR"
+  printf '#!/usr/bin/env bash\nprintf "MIGRATE_OK\\n"\n' >"$BIN_DIR/sfoltire"
+  chmod +x "$BIN_DIR/sfoltire"
+  OS="linux"
+  AUTO_FLOW=1
+  INPUT=""
+  have() {
+    case "$1" in
+      psql) return 0 ;;
+      *) command -v "$1" >/dev/null 2>&1 ;;
+    esac
+  }
+  pg17_pgvector_installed() { return 0; }
+  port_open() { [ "${2:-}" = "5432" ]; }
+  psql() {
+    if [ "${1:-}" = "--version" ]; then
+      printf 'psql (PostgreSQL) 17.4 (Debian 17.4-1)\n'
+      return 0
+    fi
+    printf 'USER_PSQL:%s\n' "$*" >&2
+    printf '1\n'
+  }
+  pg_admin_psql() {
+    printf 'ADMIN_PSQL:%s\n' "$*" >&2
+    case "$*" in
+      *"pg_roles"*) printf '0\n' ;;
+      *"pg_database"*) printf '0\n' ;;
+      *"pg_available_extensions"*) printf '1\n' ;;
+    esac
+    return 0
+  }
+  pg_admin_createdb() {
+    printf 'ADMIN_CREATEDB:%s\n' "$*" >&2
+    return 0
+  }
+  setup_native_postgres && grep -q '^DATABASE_URL=postgres://sfoltire:.*@127\.0\.0\.1:5432/sfoltire$' "$BIN_DIR/.env" && printf 'SETUP_NATIVE_PG_OK\n'
+) 2>&1 )"
+printf '%s\n' "$NATIVE_PG_LOG" | grep -Fq "ADMIN_PSQL:5432 -d sfoltire -c CREATE EXTENSION IF NOT EXISTS vector;" \
+  && printf '%s\n' "$NATIVE_PG_LOG" | grep -Fq "ADMIN_PSQL:5432 -d template1 -c CREATE EXTENSION IF NOT EXISTS vector;" \
+  && printf '%s\n' "$NATIVE_PG_LOG" | grep -Fq "MIGRATE_OK" \
+  && printf '%s\n' "$NATIVE_PG_LOG" | grep -Fq "SETUP_NATIVE_PG_OK" \
+  && check "setup_native_postgres creates extensions as superuser, detects :5432 immediately, and runs migrate with empty INPUT" ok \
+  || check "setup_native_postgres creates extensions as superuser, detects :5432 immediately, and runs migrate with empty INPUT" fail
 
 REC_LINUX_DOCKER="$( (
   OS="linux"; ASSET="sfoltire-linux-x86_64.tar.gz"

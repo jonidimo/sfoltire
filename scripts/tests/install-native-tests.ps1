@@ -504,6 +504,10 @@ try {
         ((Resolve-InstallMode -ManualFlag $true -EnvMode '') -eq 'manual')
     Check 'Resolve-InstallMode: SFOLTIRE_INSTALL_MODE=auto selects auto' `
         ((Resolve-InstallMode -EnvMode 'auto') -eq 'auto')
+    Check 'Resolve-InstallMode: -Docker selects docker' `
+        ((Resolve-InstallMode -DockerFlag $true -EnvMode '') -eq 'docker')
+    Check 'Resolve-InstallMode: SFOLTIRE_INSTALL_MODE=docker selects docker' `
+        ((Resolve-InstallMode -EnvMode 'docker') -eq 'docker')
 
     # Positive end-to-end `Install-LlamaCppZip` SHA-256 `digest` verification & extraction.
     $llamaOkRoot = Join-Path $tmpRoot 'llama-digest-ok'

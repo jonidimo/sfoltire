@@ -101,7 +101,7 @@ remove_external_tool() { # remove_external_tool ID -> best-effort removal of OUR
     *)
       warn "no automatic removal on this OS for ${id}; remove it manually:"
       case "$id" in
-        docker) info "  sudo apt-get remove -y docker.io docker-compose-v2 (or your distro equivalent)" ;;
+        docker) info "  sudo apt-get remove -y docker.io docker-compose docker-compose-v2 docker-ce docker-compose-plugin (or your distro equivalent)" ;;
         llama) info "  remove the llama.cpp build directory recorded by the installer" ;;
         ffmpeg) info "  sudo apt-get remove -y ffmpeg (or your distro equivalent)" ;;
         ollama) info "  remove Ollama with its official uninstall instructions: https://ollama.com" ;;

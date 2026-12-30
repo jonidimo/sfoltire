@@ -23,6 +23,9 @@
   Run the full native stack (portable PostgreSQL 17 + pgvector + embedder +
   binaries) without opening the menu. Used by the de-elevation helper.
 
+.PARAMETER Docker
+  Run the Full Docker Stack directly without opening the menu.
+
 .PARAMETER Auto
   Run the recommended full native setup automatically without opening the menu.
 
@@ -38,6 +41,7 @@ param(
     [switch]$Auto,
     [switch]$Manual,
     [switch]$Native,
+    [switch]$Docker,
     [switch]$Update,
     [switch]$NoMain
 )
@@ -645,15 +649,17 @@ function Resolve-InstallMode {
         [bool]$ManualFlag = $false,
         [bool]$UpdateFlag = $false,
         [bool]$NativeFlag = $false,
+        [bool]$DockerFlag = $false,
         [string]$EnvMode = $env:SFOLTIRE_INSTALL_MODE
     )
     if ($UpdateFlag) { return 'update' }
     if ($NativeFlag) { return 'native' }
+    if ($DockerFlag) { return 'docker' }
     if ($AutoFlag) { return 'auto' }
     if ($ManualFlag) { return 'manual' }
     if (-not [string]::IsNullOrWhiteSpace($EnvMode)) {
         $norm = $EnvMode.Trim().ToLowerInvariant()
-        if ($norm -in @('auto', 'manual', 'update', 'native')) { return $norm }
+        if ($norm -in @('auto', 'manual', 'update', 'native', 'docker')) { return $norm }
     }
     return 'prompt'
 }
@@ -3108,7 +3114,7 @@ function Show-Menu {
 if ($NoMain -or $env:SFOLTIRE_NO_MAIN -eq '1') {
     return
 }
-$installMode = Resolve-InstallMode -AutoFlag $Auto -ManualFlag $Manual -UpdateFlag $Update -NativeFlag $Native
+$installMode = Resolve-InstallMode -AutoFlag $Auto -ManualFlag $Manual -UpdateFlag $Update -NativeFlag $Native -DockerFlag $Docker
 if ($installMode -eq 'update') {
     Initialize-ConsoleEncoding
     Update-Sfoltire
@@ -3119,40 +3125,75 @@ if ($installMode -eq 'native') {
     Install-NativeStack
     return
 }
+if ($installMode -eq 'docker') {
+    Initialize-ConsoleEncoding
+    Install-DockerStack
+    return
+}
 Show-Header
 if ($installMode -eq 'auto') {
     Install-NativeStack -AutoFlow
     return
 }
 if (-not (Test-InteractiveHost)) {
-    Write-Info 'non-interactive input: pass -Auto for automatic install, -Update to upgrade, or run in a console for the menu.'
+    Write-Info 'non-interactive input: pass -Auto, -Native, -Docker, or -Update, or run in a console for the menu.'
     return
 }
 if ($installMode -eq 'prompt') {
     Write-Host ''
     if (Test-Path Env:NO_COLOR) {
-        Write-Host '  Recommended for this system:'
-        Write-Host '    -> Full Native Install (portable PostgreSQL 17 + pgvector + tray, no Docker, no Admin)'
+        Write-Host '  Choose how to install sfoltire:'
+        Write-Host '    [1] Full Native Install (portable PostgreSQL 17 + pgvector + tray, no Docker, no Admin)  [recommended]'
+        Write-Host '    [2] Full Docker Stack   (Docker Desktop / WSL2 engine + bundled Harrier-0.6B embedder)'
     } else {
-        Write-Host '  Recommended for this system:' -ForegroundColor White
-        Write-Host '    -> Full Native Install (portable PostgreSQL 17 + pgvector + tray, no Docker, no Admin)' -ForegroundColor Cyan
+        Write-Host '  Choose how to install sfoltire:' -ForegroundColor White
+        Write-Host '    [1] Full Native Install (portable PostgreSQL 17 + pgvector + tray, no Docker, no Admin)  [recommended]' -ForegroundColor Cyan
+        Write-Host '    [2] Full Docker Stack   (Docker Desktop / WSL2 engine + bundled Harrier-0.6B embedder)' -ForegroundColor Gray
     }
     Write-Host ''
-    $quick = Read-Choice -Prompt '  Press [Enter] to install & launch, [m] for full menu, [u] to uninstall, [q] to quit' -Default 'auto'
+    $quick = Read-Choice -Prompt '  Press [Enter] for [1] Native (recommended), [2] Docker, [m] menu, [u] uninstall, [q] quit' -Default 'auto'
     if ($quick -match '^(q|quit|0)$') { return }
     if ($quick -match '^(u|uninstall)$') {
         try { Invoke-UninstallChoice } catch { Write-Fail $_.Exception.Message }
         return
     }
-    if ($quick -match '^(auto|a|y|yes)$') {
-        try { Install-NativeStack -AutoFlow } catch { Write-Fail $_.Exception.Message }
-        return
+    $openMenuAfterRecovery = $false
+    if ($quick -match '^(auto|a|y|yes|1|n|native)$') {
+        try {
+            Install-NativeStack -AutoFlow
+            return
+        } catch {
+            Write-Fail $_.Exception.Message
+            Write-Host ''
+            Write-Host '  Next step: [s] Switch to Docker Stack, [m] Open full menu, [q] Quit'
+            $recov = Read-Choice -Prompt '  Choose [s/m/q] (Enter = m)' -Default 'm'
+            if ($recov -match '^(s|switch)$') {
+                try { Install-DockerStack } catch { Write-Fail $_.Exception.Message }
+                return
+            }
+            if ($recov -match '^(q|quit|0)$') { return }
+            $openMenuAfterRecovery = $true
+        }
+    } elseif ($quick -match '^(2|d|docker)$') {
+        try {
+            Install-DockerStack
+            return
+        } catch {
+            Write-Fail $_.Exception.Message
+            Write-Host ''
+            Write-Host '  Next step: [s] Switch to Full Native Install (no Docker), [m] Open full menu, [q] Quit'
+            $recov = Read-Choice -Prompt '  Choose [s/m/q] (Enter = m)' -Default 'm'
+            if ($recov -match '^(s|switch)$') {
+                try { Install-NativeStack -AutoFlow } catch { Write-Fail $_.Exception.Message }
+                return
+            }
+            if ($recov -match '^(q|quit|0)$') { return }
+            $openMenuAfterRecovery = $true
+        }
     }
-    if ($quick -notmatch '^(m|menu|manual)$') {
-        # Allow direct numeric shortcut (`1`..`7`, `p`) straight from the 1-Enter prompt too.
+    if (-not $openMenuAfterRecovery -and $quick -notmatch '^(m|menu|manual)$') {
+        # Allow direct numeric shortcut (`3`..`7`, `p`) straight from the prompt too.
         switch ($quick) {
-            '1' { try { Install-NativeStack } catch { Write-Fail $_.Exception.Message }; return }
-            '2' { try { Install-DockerStack } catch { Write-Fail $_.Exception.Message }; return }
             '3' { try { Install-Binary } catch { Write-Fail $_.Exception.Message }; return }
             '4' { try { Install-Embedder } catch { Write-Fail $_.Exception.Message }; return }
             '5' { try { Invoke-Integrate } catch { Write-Fail $_.Exception.Message }; return }
