@@ -1646,10 +1646,17 @@ inline_uninstall_fallback() {
       kill "$pid" 2>/dev/null || true
     done
   done
+  if [ -f "$DATA_DIR/docker-compose.yml" ] && have docker && ensure_docker_daemon && docker_compose_ok; then
+    local drc=0
+    confirm_yes "stop & remove sfoltire Docker containers in $DATA_DIR?" || drc=$?
+    if [ "$drc" -eq 0 ]; then
+      ( cd "$DATA_DIR" && run_docker_compose down ) || warn "docker compose down failed"
+    fi
+  fi
   if [ -x "$BIN_DIR/sfoltire" ]; then
     "$BIN_DIR/sfoltire" integrate --uninstall --all || warn "integrate --uninstall did not finish"
   fi
-  rm -f "$BIN_DIR/sfoltire" "$BIN_DIR/sfoltire-tray" "$BIN_DIR/sfoltire-embedder"
+  rm -f "$BIN_DIR/sfoltire" "$BIN_DIR/sfoltire-tray" "$BIN_DIR/sfoltire-embedder" "$BIN_DIR/embedder.json"
   rm -f "$HOME"/.local/share/applications/sfoltire*.desktop
   ok "removed sfoltire binaries and desktop entries"
   local rc=0

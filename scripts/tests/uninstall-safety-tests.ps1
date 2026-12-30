@@ -68,6 +68,21 @@ try {
         ($recordedStrings.Count -eq 1) -and ($recordedStrings[0].Id -eq 'ggml.llamacpp'))
     Check 'recorded tools: missing file yields none' (
         @(Get-RecordedExternalTools -Path (Join-Path $tmpRoot 'nope.json')).Count -eq 0)
+
+    # Find-SfoltireComposeFile: finds DataDir\docker-compose.yml first and ignores unrelated CWD compose files.
+    $cData = Join-Path $tmpRoot 'compose-data'
+    $cForeign = Join-Path $tmpRoot 'compose-foreign'
+    $cSfoltireCwd = Join-Path $tmpRoot 'compose-sfoltire-cwd'
+    New-Item -ItemType Directory -Path $cData, $cForeign, $cSfoltireCwd -Force | Out-Null
+    Set-Content -Path (Join-Path $cForeign 'docker-compose.yml') -Encoding ASCII -Value "services:`n  web:`n"
+    Set-Content -Path (Join-Path $cSfoltireCwd 'docker-compose.yml') -Encoding ASCII -Value "services:`n  sfoltire:`n"
+    Check 'Find-SfoltireComposeFile: ignores unrelated CWD compose file' (
+        $null -eq (Find-SfoltireComposeFile -DataRoot $cData -WorkingDir $cForeign))
+    Check 'Find-SfoltireComposeFile: accepts sfoltire CWD compose file' (
+        (Find-SfoltireComposeFile -DataRoot $cData -WorkingDir $cSfoltireCwd) -eq (Join-Path $cSfoltireCwd 'docker-compose.yml'))
+    Set-Content -Path (Join-Path $cData 'docker-compose.yml') -Encoding ASCII -Value "services:`n  sfoltire:`n"
+    Check 'Find-SfoltireComposeFile: prefers DataDir\docker-compose.yml over CWD' (
+        (Find-SfoltireComposeFile -DataRoot $cData -WorkingDir $cSfoltireCwd) -eq (Join-Path $cData 'docker-compose.yml'))
 } finally {
     Remove-Item -Path $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item Env:SFOLTIRE_NO_MAIN -ErrorAction SilentlyContinue

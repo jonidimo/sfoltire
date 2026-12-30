@@ -203,6 +203,99 @@ else
   fail "find_compose_file empty when none"
 fi
 
+# resolve_sfoltire_compose_file: prefers DATA_DIR root (where install.sh writes it),
+# accepts sfoltire compose in CWD, and refuses unrelated CWD compose files.
+mkdir -p "$TMP_HOME/res-data" "$TMP_HOME/res-foreign" "$TMP_HOME/res-sfoltire-cwd"
+printf 'services:\n  postgres:\n' >"$TMP_HOME/res-foreign/docker-compose.yml"
+printf 'services:\n  sfoltire:\n' >"$TMP_HOME/res-sfoltire-cwd/docker-compose.yml"
+if ( SFOLTIRE_NO_MAIN=1 . "$UNINSTALL" >/dev/null 2>&1
+     ! resolve_sfoltire_compose_file "$TMP_HOME/res-data" "$TMP_HOME/res-foreign" >/dev/null 2>&1 ); then
+  pass "resolve_sfoltire_compose_file ignores unrelated docker-compose.yml in CWD"
+else
+  fail "resolve_sfoltire_compose_file ignores unrelated docker-compose.yml in CWD"
+fi
+if ( SFOLTIRE_NO_MAIN=1 . "$UNINSTALL" >/dev/null 2>&1
+     [ "$(resolve_sfoltire_compose_file "$TMP_HOME/res-data" "$TMP_HOME/res-sfoltire-cwd")" = "$TMP_HOME/res-sfoltire-cwd/docker-compose.yml" ] ); then
+  pass "resolve_sfoltire_compose_file accepts sfoltire docker-compose.yml in CWD"
+else
+  fail "resolve_sfoltire_compose_file accepts sfoltire docker-compose.yml in CWD"
+fi
+printf 'services:\n  sfoltire:\n' >"$TMP_HOME/res-data/docker-compose.yml"
+if ( SFOLTIRE_NO_MAIN=1 . "$UNINSTALL" >/dev/null 2>&1
+     [ "$(resolve_sfoltire_compose_file "$TMP_HOME/res-data" "$TMP_HOME/res-sfoltire-cwd")" = "$TMP_HOME/res-data/docker-compose.yml" ] ); then
+  pass "resolve_sfoltire_compose_file prefers DATA_DIR/docker-compose.yml over CWD"
+else
+  fail "resolve_sfoltire_compose_file prefers DATA_DIR/docker-compose.yml over CWD"
+fi
+
+# docker_compose_v2_standalone_ok: accepts v2, rejects legacy v1
+if ( SFOLTIRE_NO_MAIN=1 . "$UNINSTALL" >/dev/null 2>&1
+     have() { [ "$1" = "docker-compose" ]; }
+     docker-compose() { printf 'Docker Compose version 2.26.1\n'; }
+     docker_compose_v2_standalone_ok ); then
+  pass "docker_compose_v2_standalone_ok accepts Compose v2"
+else
+  fail "docker_compose_v2_standalone_ok accepts Compose v2"
+fi
+if ( SFOLTIRE_NO_MAIN=1 . "$UNINSTALL" >/dev/null 2>&1
+     have() { [ "$1" = "docker-compose" ]; }
+     docker-compose() { printf 'docker-compose version 1.29.2, build unknown\n'; }
+     ! docker_compose_v2_standalone_ok ); then
+  pass "docker_compose_v2_standalone_ok rejects legacy Compose v1"
+else
+  fail "docker_compose_v2_standalone_ok rejects legacy Compose v1"
+fi
+
+# offer_docker_down: finds DATA_DIR/docker-compose.yml, uses sudo + standalone v2 when needed,
+# and NEVER runs `down -v` when KEEP_DATA=1 even under PURGE=1.
+DOCKER_DOWN_LOG="$( (
+  SFOLTIRE_NO_MAIN=1 . "$UNINSTALL" >/dev/null 2>&1
+  PURGE=1
+  KEEP_DATA=1
+  have() {
+    case "$1" in
+      docker|docker-compose|sudo) return 0 ;;
+      *) command -v "$1" >/dev/null 2>&1 ;;
+    esac
+  }
+  id() { [ "${1:-}" = "-u" ] && printf '1000\n' || command id "$@"; }
+  docker() { return 1; }
+  docker-compose() {
+    if [ "${1:-}" = "version" ]; then printf 'Docker Compose version 2.26.1\n'; return 0; fi
+    return 0
+  }
+  sudo() {
+    if [ "${1:-}" = "-n" ]; then shift; fi
+    if [ "${1:-}" = "docker" ] && [ "${2:-}" = "info" ]; then return 0; fi
+    if [ "${1:-}" = "docker" ] && [ "${2:-}" = "compose" ]; then return 1; fi
+    printf 'SUDO_CMD:%s\n' "$*"
+    return 0
+  }
+  offer_docker_down "$TMP_HOME/res-data"
+) 2>&1 )"
+case "$DOCKER_DOWN_LOG" in
+  *"SUDO_CMD:docker-compose down"*)
+    case "$DOCKER_DOWN_LOG" in
+      *"down -v"*) fail "offer_docker_down uses sudo + standalone v2 and respects KEEP_DATA=1" ;;
+      *) pass "offer_docker_down uses sudo + standalone v2 and respects KEEP_DATA=1" ;;
+    esac
+    ;;
+  *) fail "offer_docker_down uses sudo + standalone v2 and respects KEEP_DATA=1" ;;
+esac
+
+# stop_embedder: inspects both DATA_DIR/embedder.json and BIN_DIR/embedder.json
+mkdir -p "$TMP_HOME/emb-data" "$TMP_HOME/emb-bin"
+printf '{"command": "/opt/sfoltire/bin/llama-server", "port": 8082}\n' >"$TMP_HOME/emb-bin/embedder.json"
+EMB_OUT="$( (
+  SFOLTIRE_NO_MAIN=1 . "$UNINSTALL" >/dev/null 2>&1
+  running_pids_for() { printf ''; }
+  stop_embedder "$TMP_HOME/emb-data" "$TMP_HOME/emb-bin"
+) 2>&1 )"
+case "$EMB_OUT" in
+  *"/opt/sfoltire/bin/llama-server"*) pass "stop_embedder checks BIN_DIR/embedder.json too" ;;
+  *) fail "stop_embedder checks BIN_DIR/embedder.json too" ;;
+esac
+
 # sourcing has no side effects: fresh empty HOME stays empty after sourcing
 EMPTY_HOME="$(mktemp -d "${TMPDIR:-/tmp}/sfoltire-uninstall-empty.XXXXXX")"
 ( export HOME="$EMPTY_HOME"; set -u; SFOLTIRE_NO_MAIN=1 . "$UNINSTALL" ) >/dev/null 2>&1

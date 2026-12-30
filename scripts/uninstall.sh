@@ -13,6 +13,8 @@ PURGE=0
 ASSUME_YES=0
 KEEP_DATA=0
 TTY=0
+UNINSTALL_DOCKER_SUDO=0
+UNINSTALL_COMPOSE_MODE=""
 
 usage() {
   cat <<'EOF'
@@ -29,6 +31,89 @@ ok() { printf '  [ok] %s\n' "$1"; }
 warn() { printf '  [!!] %s\n' "$1"; }
 info() { printf '  --   %s\n' "$1"; }
 have() { command -v "$1" >/dev/null 2>&1; }
+
+sudo_run() {
+  if [ "$(id -u)" -eq 0 ]; then
+    "$@"
+    return $?
+  fi
+  if ! have sudo; then
+    warn "sudo is not available; run manually: $*"
+    return 1
+  fi
+  info "running: sudo $*"
+  sudo "$@"
+}
+
+docker_compose_v2_standalone_ok() {
+  have docker-compose || return 1
+  local ver=""
+  ver="$(docker-compose version 2>/dev/null || docker-compose --version 2>/dev/null || true)"
+  case "$ver" in
+    *"version v2."*|"Docker Compose version v2."*|"Docker Compose version 2."*|"docker-compose version 2."*|*"version 2."*)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+detect_docker_compose_runner() { # sets UNINSTALL_DOCKER_SUDO (0/1) and UNINSTALL_COMPOSE_MODE (plugin/standalone)
+  UNINSTALL_DOCKER_SUDO=0
+  UNINSTALL_COMPOSE_MODE=""
+  if ! have docker && ! have docker-compose; then
+    return 1
+  fi
+  if have docker; then
+    if ! docker info >/dev/null 2>&1; then
+      if [ "$(id -u)" -ne 0 ] && have sudo; then
+        if [ "$TTY" = "1" ]; then
+          sudo docker info >/dev/null 2>&1 && UNINSTALL_DOCKER_SUDO=1
+        else
+          sudo -n docker info >/dev/null 2>&1 && UNINSTALL_DOCKER_SUDO=1
+        fi
+      fi
+    fi
+    if [ "$UNINSTALL_DOCKER_SUDO" = "1" ]; then
+      if [ "$TTY" = "1" ]; then
+        if sudo docker compose version >/dev/null 2>&1; then
+          UNINSTALL_COMPOSE_MODE="plugin"
+          return 0
+        fi
+      else
+        if sudo -n docker compose version >/dev/null 2>&1; then
+          UNINSTALL_COMPOSE_MODE="plugin"
+          return 0
+        fi
+      fi
+    else
+      if docker compose version >/dev/null 2>&1; then
+        UNINSTALL_COMPOSE_MODE="plugin"
+        return 0
+      fi
+    fi
+  fi
+  if docker_compose_v2_standalone_ok; then
+    UNINSTALL_COMPOSE_MODE="standalone"
+    return 0
+  fi
+  return 1
+}
+
+run_docker_compose() {
+  if [ "$UNINSTALL_COMPOSE_MODE" = "standalone" ]; then
+    if [ "$UNINSTALL_DOCKER_SUDO" = "1" ]; then
+      sudo_run docker-compose "$@"
+    else
+      docker-compose "$@"
+    fi
+    return $?
+  fi
+  if [ "$UNINSTALL_DOCKER_SUDO" = "1" ]; then
+    sudo_run docker compose "$@"
+  else
+    docker compose "$@"
+  fi
+}
 
 confirm() { # confirm PROMPT -> 0 approved; never prompts without a TTY
   [ "$TTY" = "1" ] || return 1
@@ -80,8 +165,18 @@ EOF
   printf '%s' "$out"
 }
 
+installed_apt_pkgs() { # installed_apt_pkgs PKG... -> prints only installed package names
+  local pkg=""
+  have dpkg-query || return 0
+  for pkg in "$@"; do
+    if dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -q 'install ok installed'; then
+      printf '%s\n' "$pkg"
+    fi
+  done
+}
+
 remove_external_tool() { # remove_external_tool ID -> best-effort removal of OUR recorded tool
-  local id="$1"
+  local id="$1" pkgs="" target=""
   case "$(uname -s)" in
     Darwin)
       if ! have brew; then
@@ -98,17 +193,96 @@ remove_external_tool() { # remove_external_tool ID -> best-effort removal of OUR
         *) warn "no removal recipe for ${id}; remove it manually"; return 1 ;;
       esac
       ;;
-    *)
-      warn "no automatic removal on this OS for ${id}; remove it manually:"
+    Linux)
       case "$id" in
-        docker) info "  sudo apt-get remove -y docker.io docker-compose docker-compose-v2 docker-ce docker-compose-plugin (or your distro equivalent)" ;;
-        llama) info "  remove the llama.cpp build directory recorded by the installer" ;;
-        ffmpeg) info "  sudo apt-get remove -y ffmpeg (or your distro equivalent)" ;;
-        ollama) info "  remove Ollama with its official uninstall instructions: https://ollama.com" ;;
-        lmstudio) info "  remove the LM Studio AppImage/application manually" ;;
-        postgres) info "  sudo apt-get remove -y postgresql-17 postgresql-17-pgvector (or your distro equivalent)" ;;
-        *) info "  winget/manual removal for: ${id}" ;;
+        docker)
+          if have apt-get; then
+            pkgs="$(installed_apt_pkgs docker.io docker-compose docker-compose-v2 docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin | tr '\n' ' ')"
+            if [ -n "${pkgs% }" ]; then
+              # shellcheck disable=SC2086
+              sudo_run env DEBIAN_FRONTEND=noninteractive apt-get remove -y $pkgs
+              return $?
+            fi
+            info "no recorded Docker apt packages remain installed"
+            return 0
+          elif have dnf; then
+            sudo_run dnf remove -y docker docker-compose-plugin
+            return $?
+          elif have pacman; then
+            sudo_run pacman -Rs --noconfirm docker docker-compose
+            return $?
+          fi
+          info "  sudo apt-get remove -y docker.io docker-compose docker-compose-v2 docker-ce docker-compose-plugin (or your distro equivalent)"
+          return 1
+          ;;
+        llama)
+          if [ -L "$BIN_DIR/llama-server" ]; then
+            target="$(readlink "$BIN_DIR/llama-server" 2>/dev/null || true)"
+            case "$target" in
+              "$DATA_DIR"/llama.cpp/*) rm -f "$BIN_DIR/llama-server" ;;
+            esac
+          fi
+          if [ -d "$DATA_DIR/llama.cpp" ] && safe_delete_path "$DATA_DIR/llama.cpp"; then
+            rm -rf "$DATA_DIR/llama.cpp"
+            return $?
+          fi
+          info "llama.cpp source directory already gone"
+          return 0
+          ;;
+        ffmpeg)
+          if have apt-get; then
+            sudo_run env DEBIAN_FRONTEND=noninteractive apt-get remove -y ffmpeg
+            return $?
+          elif have dnf; then
+            sudo_run dnf remove -y ffmpeg
+            return $?
+          elif have pacman; then
+            sudo_run pacman -Rs --noconfirm ffmpeg
+            return $?
+          fi
+          info "  sudo apt-get remove -y ffmpeg (or your distro equivalent)"
+          return 1
+          ;;
+        postgres)
+          if [ "$PURGE" != "1" ] && ! confirm "Really uninstall system PostgreSQL 17 packages? (other databases on this server may be affected)"; then
+            info "kept PostgreSQL 17 packages"
+            return 1
+          fi
+          if have apt-get; then
+            pkgs="$(installed_apt_pkgs postgresql-17 postgresql-17-pgvector | tr '\n' ' ')"
+            if [ -n "${pkgs% }" ]; then
+              # shellcheck disable=SC2086
+              sudo_run env DEBIAN_FRONTEND=noninteractive apt-get remove -y $pkgs
+              return $?
+            fi
+            info "no PostgreSQL 17 apt packages remain installed"
+            return 0
+          elif have dnf; then
+            sudo_run dnf remove -y postgresql17-server postgresql17-pgvector
+            return $?
+          elif have pacman; then
+            sudo_run pacman -Rs --noconfirm postgresql pgvector
+            return $?
+          fi
+          info "  sudo apt-get remove -y postgresql-17 postgresql-17-pgvector (or your distro equivalent)"
+          return 1
+          ;;
+        ollama)
+          warn "remove Ollama with its official uninstall instructions: https://ollama.com"
+          return 1
+          ;;
+        lmstudio)
+          warn "remove the LM Studio AppImage/application manually"
+          return 1
+          ;;
+        *)
+          warn "no automatic removal for ${id}; remove it manually"
+          return 1
+          ;;
       esac
+      ;;
+    *)
+      warn "no automatic removal on this OS for ${id}; remove it manually"
       return 1
       ;;
   esac
@@ -183,13 +357,14 @@ process_stop_targets() { # process_stop_targets BIN_DIR -> exact paths of our ru
   done
 }
 
-stop_process_targets() { # stop_process_targets -> stops only paths listed by process_stop_targets
-  local bin_dir="${1:-$BIN_DIR}" t pid rc=0
+stop_process_targets() { # stop_process_targets [BIN_DIR] -> stops our running binaries + pidfile
+  local bin_dir="${1:-$BIN_DIR}" t pid rc=0 stopped_pids="" i still=0
   while IFS= read -r t; do
     [ -n "$t" ] || continue
     for pid in $(running_pids_for "$t"); do
       if kill "$pid" 2>/dev/null; then
         ok "stopped $(basename "$t") (pid $pid)"
+        stopped_pids="$stopped_pids $pid"
       else
         warn "could not stop $(basename "$t") (pid $pid)"
         rc=1
@@ -198,6 +373,33 @@ stop_process_targets() { # stop_process_targets -> stops only paths listed by pr
   done <<EOF
 $(process_stop_targets "$bin_dir")
 EOF
+  if [ -f "$DATA_DIR/sfoltire.pid" ]; then
+    pid="$(tr -d '[:space:]' <"$DATA_DIR/sfoltire.pid" 2>/dev/null || true)"
+    case "$pid" in
+      ''|*[!0-9]*) pid="" ;;
+    esac
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      case "$(ps -p "$pid" -o args= 2>/dev/null || true)" in
+        *sfoltire*)
+          if kill "$pid" 2>/dev/null; then
+            ok "stopped sfoltire (pid $pid)"
+            stopped_pids="$stopped_pids $pid"
+          fi
+          ;;
+      esac
+    fi
+    rm -f "$DATA_DIR/sfoltire.pid"
+  fi
+  if [ -n "$stopped_pids" ]; then
+    for i in 1 2 3 4 5 6; do
+      still=0
+      for pid in $stopped_pids; do
+        if kill -0 "$pid" 2>/dev/null; then still=1; fi
+      done
+      [ "$still" = "0" ] && break
+      sleep 0.5 2>/dev/null || sleep 1
+    done
+  fi
   return "$rc"
 }
 
@@ -207,24 +409,57 @@ embedder_command() { # embedder_command EMBEDDER_JSON -> "command" field or empt
   sed -n 's/.*"command"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$f" | head -n 1
 }
 
-stop_embedder() { # stop_embedder DATA_DIR -> stops llama-server only if it matches embedder.json
-  local json="$1/embedder.json" cfg pid rc=0
-  [ -f "$json" ] || { info "no embedder.json, nothing to stop"; return 0; }
-  cfg="$(embedder_command "$json")"
-  [ -n "$cfg" ] || { info "embedder.json has no command, nothing to stop"; return 0; }
-  if [ -n "$(running_pids_for "$cfg")" ]; then
-    for pid in $(running_pids_for "$cfg"); do
-      if kill "$pid" 2>/dev/null; then
-        ok "stopped embedder (pid $pid)"
-      else
-        warn "could not stop embedder (pid $pid)"
-        rc=1
-      fi
-    done
-  else
-    info "embedder not running (configured: $cfg)"
+stop_embedder() { # stop_embedder DATA_DIR [BIN_DIR] -> stops llama-server only if it matches embedder.json
+  local data_dir="$1" bin_dir="${2:-}" json="" cfg="" pid="" rc=0 found_any=0 seen_cmds=""
+  for json in "$data_dir/embedder.json" "${bin_dir:+$bin_dir/embedder.json}"; do
+    [ -n "$json" ] && [ -f "$json" ] || continue
+    found_any=1
+    cfg="$(embedder_command "$json")"
+    [ -n "$cfg" ] || continue
+    case "
+${seen_cmds}
+" in
+      *"
+${cfg}
+"*) continue ;;
+    esac
+    seen_cmds="${seen_cmds}
+${cfg}"
+    if [ -n "$(running_pids_for "$cfg")" ]; then
+      for pid in $(running_pids_for "$cfg"); do
+        if kill "$pid" 2>/dev/null; then
+          ok "stopped embedder (pid $pid)"
+        else
+          warn "could not stop embedder (pid $pid)"
+          rc=1
+        fi
+      done
+    else
+      info "embedder not running (configured: $cfg)"
+    fi
+  done
+  if [ "$found_any" = "0" ]; then
+    info "no embedder.json, nothing to stop"
   fi
   return "$rc"
+}
+
+remove_managed_embedder_files() { # remove_managed_embedder_files BIN_DIR -> cleans sfoltire-owned embedder descriptors
+  local bin_dir="$1" cfg=""
+  if [ -f "$bin_dir/embedder.json" ]; then
+    cfg="$(embedder_command "$bin_dir/embedder.json")"
+    rm -f "$bin_dir/embedder.json" && ok "removed $bin_dir/embedder.json"
+    case "$cfg" in
+      "$bin_dir"/llama/*)
+        if [ -d "$bin_dir/llama" ]; then
+          rm -rf "$bin_dir/llama" && ok "removed managed $bin_dir/llama"
+        fi
+        ;;
+    esac
+  fi
+  if [ -f "$bin_dir/start-embedder.sh" ] && grep -q '^# sfoltire local embedder:' "$bin_dir/start-embedder.sh" 2>/dev/null; then
+    rm -f "$bin_dir/start-embedder.sh" && ok "removed $bin_dir/start-embedder.sh"
+  fi
 }
 
 find_pg_ctl() { # find_pg_ctl -> path of a pg_ctl that may belong to our local cluster
@@ -258,7 +493,7 @@ stop_local_postgres() { # stop_local_postgres DATA_DIR -> pg_ctl stop -m fast if
 }
 
 offer_system_postgres() { # offer_system_postgres -> system service/package removal, gated
-  local found=0
+  local found=0 unit=""
   if have brew && brew services list 2>/dev/null | grep -q '^postgresql@17 '; then
     found=1
     if confirm "Stop the system brew service postgresql@17?"; then
@@ -267,16 +502,25 @@ offer_system_postgres() { # offer_system_postgres -> system service/package remo
       info "kept system brew postgresql@17"
     fi
   fi
-  if have systemctl && systemctl list-unit-files 2>/dev/null | grep -q '^postgresql@17\.service'; then
-    found=1
-    if confirm "Stop the system service postgresql@17?"; then
-      sudo systemctl stop postgresql@17 && ok "stopped system postgresql@17" || warn "systemctl stop failed"
-    else
-      info "kept system postgresql@17"
-    fi
-    info "package removal (apt-get remove --purge) needs interactive double confirmation; run it manually"
+  if have systemctl; then
+    for unit in postgresql@17-main.service postgresql-17.service postgresql@17.service; do
+      if systemctl list-units --type=service --all --no-legend 2>/dev/null | awk '{print $1}' | grep -qx "$unit" \
+         || systemctl list-unit-files --no-legend 2>/dev/null | awk '{print $1}' | grep -qx "$unit"; then
+        found=1
+        if systemctl is-active --quiet "$unit" 2>/dev/null; then
+          if confirm "Stop the system service ${unit}?"; then
+            sudo_run systemctl stop "$unit" && ok "stopped system ${unit}" || warn "systemctl stop ${unit} failed"
+          else
+            info "kept system ${unit}"
+          fi
+        else
+          info "system service ${unit} is already stopped"
+        fi
+        break
+      fi
+    done
   fi
-  [ "$found" = "1" ] || info "no system postgresql@17 detected"
+  [ "$found" = "1" ] || info "no system postgresql 17 service detected"
   return 0
 }
 
@@ -353,32 +597,67 @@ find_compose_file() { # find_compose_file DIR -> first compose file that exists,
   return 1
 }
 
-offer_docker_down() { # offer_docker_down DATA_DIR -> docker compose down with confirmations
-  local compose="" dir
-  for dir in "$1/docker" "$PWD"; do
-    compose="$(find_compose_file "$dir")" && break
+resolve_sfoltire_compose_file() { # resolve_sfoltire_compose_file DATA_DIR [CWD] -> sfoltire compose path or rc 1
+  local data_dir="$1" cwd="${2:-$PWD}" dir="" f=""
+  for dir in "$data_dir" "$data_dir/docker"; do
+    if f="$(find_compose_file "$dir")"; then
+      printf '%s\n' "$f"
+      return 0
+    fi
   done
-  [ -n "$compose" ] || { info "no docker compose file, skipping"; return 0; }
-  have docker || { info "docker not installed, skipping compose down"; return 0; }
-  if ! confirm "Run docker compose down in $(dirname "$compose")?"; then
+  if [ -n "$cwd" ] && f="$(find_compose_file "$cwd")"; then
+    if grep -qi 'sfoltire' "$f" 2>/dev/null; then
+      printf '%s\n' "$f"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+offer_docker_down() { # offer_docker_down DATA_DIR -> docker compose down with confirmations
+  local compose="" compose_dir="" do_down=0 do_vols=0
+  compose="$(resolve_sfoltire_compose_file "$1" "$PWD")" || { info "no sfoltire docker compose file found, skipping"; return 0; }
+  compose_dir="$(dirname "$compose")"
+  if ! detect_docker_compose_runner; then
+    warn "Docker Compose v2 is unavailable; stop containers in ${compose_dir} manually"
+    return 0
+  fi
+  if [ "$ASSUME_YES" = "1" ] || [ "$PURGE" = "1" ]; then
+    do_down=1
+  elif confirm_default_yes "Stop & remove sfoltire Docker containers in ${compose_dir}?"; then
+    do_down=1
+  fi
+  if [ "$do_down" != "1" ]; then
     info "kept docker containers for $compose"
     return 0
   fi
-  if (cd "$(dirname "$compose")" && docker compose down); then
-    ok "docker compose down"
-  else
-    warn "docker compose down failed"
-    return 0
-  fi
-  if confirm "Also delete docker volumes? This deletes the database volume."; then
-    if confirm "Really delete the volume? Last confirmation."; then
-      (cd "$(dirname "$compose")" && docker compose down -v) \
-        && ok "docker compose down -v" || warn "docker compose down -v failed"
+  if [ "$KEEP_DATA" != "1" ]; then
+    if [ "$PURGE" = "1" ]; then
+      do_vols=1
+    elif confirm "Also delete Docker volumes in ${compose_dir} (deletes the database volume)?"; then
+      if confirm "Really delete the Docker database volume? Last confirmation."; then
+        do_vols=1
+      else
+        info "kept docker volumes"
+      fi
     else
       info "kept docker volumes"
     fi
   else
-    info "kept docker volumes"
+    info "--keep-data: keeping Docker volumes"
+  fi
+  if [ "$do_vols" = "1" ]; then
+    if (cd "$compose_dir" && run_docker_compose down -v); then
+      ok "docker compose down -v (${compose_dir})"
+    else
+      warn "docker compose down -v failed in ${compose_dir}"
+    fi
+  else
+    if (cd "$compose_dir" && run_docker_compose down); then
+      ok "docker compose down (${compose_dir})"
+    else
+      warn "docker compose down failed in ${compose_dir}"
+    fi
   fi
   return 0
 }
@@ -403,6 +682,9 @@ remove_data_dir() { # remove_data_dir DATA_DIR -> rm -rf only with purge/yes/con
     fi
   else
     warn "refusing to remove $dir (outside allowed paths)"
+  fi
+  if [ -f "$BIN_DIR/.env" ] && grep -Eq '^(SFOLTIRE_|DATABASE_URL=.*sfoltire)' "$BIN_DIR/.env" 2>/dev/null; then
+    rm -f "$BIN_DIR/.env" "$BIN_DIR/.env.bak" && ok "removed $BIN_DIR/.env"
   fi
   return 0
 }
@@ -443,7 +725,7 @@ main() {
 
   printf '\n== stopping processes ==\n'
   stop_process_targets "$BIN_DIR"
-  stop_embedder "$DATA_DIR"
+  stop_embedder "$DATA_DIR" "$BIN_DIR"
 
   printf '\n== postgresql ==\n'
   stop_local_postgres "$DATA_DIR"
@@ -454,11 +736,14 @@ main() {
 
   printf '\n== files ==\n'
   remove_desktop_files "$APPS_DIR"
+  remove_managed_embedder_files "$BIN_DIR"
   remove_launcher_if_ours "$BIN_DIR/sfoltire"
   remove_launcher_if_ours "$BIN_DIR/sfoltire-tray"
   remove_launcher_if_ours "$BIN_DIR/sfoltire-embedder"
   strip_path_snippet "${HOME}/.profile"
   strip_path_snippet "${HOME}/.bashrc"
+  strip_path_snippet "${HOME}/.zshrc"
+  strip_path_snippet "${HOME}/.zprofile"
 
   printf '\n== docker ==\n'
   offer_docker_down "$DATA_DIR"

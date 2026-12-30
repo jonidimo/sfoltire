@@ -388,35 +388,87 @@ function Test-EveryDeleteConfirmed {
     return ($Yes -or $Purge)
 }
 
-function Invoke-DockerDownOffer {
-    param([string]$ComposeDir)
-    $composeFile = $null
-    foreach ($name in @('docker-compose.yml', 'compose.yml', 'docker-compose.yaml', 'compose.yaml')) {
-        foreach ($base in @($ComposeDir, (Get-Location).Path)) {
+function Find-SfoltireComposeFile {
+    param(
+        [string]$DataRoot,
+        [string]$DockerSubDir = '',
+        [string]$WorkingDir = (Get-Location).Path
+    )
+    $names = @('docker-compose.yml', 'compose.yml', 'docker-compose.yaml', 'compose.yaml')
+    $ownedDirs = @()
+    if (-not [string]::IsNullOrWhiteSpace($DataRoot)) { $ownedDirs += $DataRoot }
+    if (-not [string]::IsNullOrWhiteSpace($DockerSubDir)) { $ownedDirs += $DockerSubDir }
+    foreach ($base in $ownedDirs) {
+        foreach ($name in $names) {
             $candidate = Join-Path $base $name
-            if (Test-Path $candidate) { $composeFile = $candidate; break }
+            if (Test-Path $candidate) { return $candidate }
         }
-        if ($composeFile) { break }
     }
+    if (-not [string]::IsNullOrWhiteSpace($WorkingDir)) {
+        foreach ($name in $names) {
+            $candidate = Join-Path $WorkingDir $name
+            if (Test-Path $candidate) {
+                try {
+                    $content = Get-Content -Path $candidate -Raw -ErrorAction SilentlyContinue
+                    if ($content -match 'sfoltire') { return $candidate }
+                } catch {
+                    Write-Verbose "could not inspect ${candidate}: $_"
+                }
+            }
+        }
+    }
+    return $null
+}
+
+function Invoke-DockerDownOffer {
+    param(
+        [string]$DataRoot,
+        [string]$ComposeDir
+    )
+    $composeFile = Find-SfoltireComposeFile -DataRoot $DataRoot -DockerSubDir $ComposeDir
     if (-not $composeFile) { return }
+    $dir = Split-Path -Parent $composeFile
     if (-not (Get-Command 'docker' -ErrorAction SilentlyContinue)) {
-        Write-Info 'a Compose stack exists but docker is not on PATH; left untouched'
+        Write-Info "a Compose stack exists at $dir but docker is not on PATH; left untouched"
         return
     }
-    if (-not (Test-UninstallInteractive)) {
-        Write-Info "non-interactive: leaving the Compose stack in $ComposeDir untouched (run 'docker compose down' yourself)"
+    $doDown = $false
+    if (Test-EveryDeleteConfirmed) {
+        $doDown = $true
+    } elseif (Test-UninstallInteractive) {
+        $answer = Read-Choice -Prompt "stop & remove sfoltire Docker containers in ${dir}? [Y/n]" -Default 'y'
+        $doDown = ($answer -notmatch '^(n|no|b|back)$')
+    } else {
+        Write-Info "non-interactive: leaving the Compose stack in $dir untouched (run 'docker compose down' yourself)"
         return
     }
-    $answer = Read-Choice -Prompt "a Docker Compose stack exists at ${ComposeDir}: run 'docker compose down' there? [y/N]" -Default 'n'
-    if ($answer -notmatch '^(y|yes)$') {
+    if (-not $doDown) {
         Write-Info 'Compose stack left running'
         return
     }
-    $dir = Split-Path -Parent $composeFile
+    $deleteVolumes = $false
+    if (-not $KeepData) {
+        if ($Purge) {
+            $deleteVolumes = $true
+        } elseif (Test-UninstallInteractive) {
+            $v1 = Read-Choice -Prompt "also delete Docker volumes in ${dir} (deletes the database volume)? [y/N]" -Default 'n'
+            if ($v1 -match '^(y|yes)$') {
+                $v2 = Read-Choice -Prompt 'really delete the Docker database volume? Last confirmation. [y/N]' -Default 'n'
+                $deleteVolumes = ($v2 -match '^(y|yes)$')
+            }
+        }
+    } else {
+        Write-Info '-KeepData: keeping Docker volumes'
+    }
     try {
         Push-Location $dir
-        & docker compose down
-        Write-Ok 'Compose stack stopped (volumes kept)'
+        if ($deleteVolumes) {
+            & docker compose down -v
+            Write-Ok "Compose stack stopped and volumes removed ($dir)"
+        } else {
+            & docker compose down
+            Write-Ok "Compose stack stopped ($dir, volumes kept)"
+        }
     } catch {
         Write-Warn "docker compose down failed: $($_.Exception.Message)"
     } finally {
@@ -465,6 +517,7 @@ function Invoke-Uninstall {
         Write-Info 'no managed portable PostgreSQL found; nothing to stop'
     }
     Stop-ManagedEmbedder -EmbedderJson $paths.EmbedderJson
+    Stop-ManagedEmbedder -EmbedderJson (Join-Path $paths.DataDir 'embedder.json')
 
     # 3) Harness entries (MCP + Agent Skill), sfoltire entries only.
     if (Test-Path $paths.GatewayExe) {
@@ -513,7 +566,10 @@ function Invoke-Uninstall {
         Write-Info "kept: $($paths.InstallDir)"
     }
 
-    # 7) User data: pgdata, logs, .env, models, cache. Never without explicit yes.
+    # 7) Docker Compose stack (MUST run BEFORE deleting DataDir, where docker-compose.yml lives).
+    Invoke-DockerDownOffer -DataRoot $paths.DataDir -ComposeDir $paths.DockerDir
+
+    # 8) User data: pgdata, logs, .env, models, cache. Never without explicit yes.
     $deleteData = $false
     if ($Purge -and -not $KeepData) {
         $deleteData = $true
@@ -528,9 +584,6 @@ function Invoke-Uninstall {
     } else {
         Write-Info "kept user data: $($paths.DataDir) (re-run with -Purge to remove it)"
     }
-
-    # 8) Docker Compose stack, if present: offer down, never -v implicitly.
-    Invoke-DockerDownOffer -ComposeDir $paths.DockerDir
 
     # 9) External tools OUR installer installed (recorded at install time):
     #    offer removal. Tools the user already had are never listed or touched.
