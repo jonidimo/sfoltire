@@ -816,6 +816,46 @@ th.num { text-align: right; }
   font-size: 12px;
   line-height: 1;
 }
+.embed-detected-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--good) 48%, var(--line));
+  background: color-mix(in srgb, var(--good) 10%, var(--panel));
+}
+.embed-preset-option.active-running {
+  border-color: color-mix(in srgb, var(--good) 55%, var(--line));
+}
+.local-llm-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--panel) 80%, var(--bg));
+}
+.local-llm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+.local-llm-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid color-mix(in srgb, var(--line) 65%, transparent);
+}
 .embed-installer-head {
   display: flex;
   align-items: center;

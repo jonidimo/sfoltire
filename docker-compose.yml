@@ -3,10 +3,11 @@
 #   cp .env.example .env   # set SFOLTIRE_UPSTREAM to your local LLM
 #   docker compose up -d
 #
-# Power users with an existing host embedder: set
-#   SFOLTIRE_EMBED_URL=http://host.docker.internal:8082
-# in .env and start without the bundled one:
+# Power users with an existing host embedder: ensure the host embedder listens
+# on 0.0.0.0:8082 (not 127.0.0.1 only) on Linux, then start without the bundled one:
 #   docker compose up -d --no-deps postgres sfoltire
+# sfoltire auto-detects host.docker.internal:8082 (Docker) and
+# host.containers.internal:8082 (Podman), or set SFOLTIRE_EMBED_URL explicitly.
 
 services:
   postgres:

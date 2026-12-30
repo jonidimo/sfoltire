@@ -201,6 +201,14 @@ impl EmbedderPreset {
         }
     }
 
+    pub fn expected_space_signature(self) -> &'static str {
+        match self {
+            Self::HarrierQ4 => "harrier-oss-v1-0.6b",
+            Self::Qwen3Q8 | Self::OllamaQwen3 => "qwen3-embedding-0.6b",
+            Self::BgeM3Q8 => "bge-m3",
+        }
+    }
+
     pub fn info(self) -> AllowlistedModelInfo {
         match self {
             Self::HarrierQ4 => AllowlistedModelInfo {
@@ -293,6 +301,165 @@ impl EmbedderInstallState {
 #[derive(Debug, Clone, Deserialize)]
 pub struct InstallEmbedderRequest {
     pub preset: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AdoptEmbedderRequest {
+    pub url: String,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedLocalEmbedder {
+    pub url: String,
+    pub runtime: String,
+    pub model_id: String,
+    pub recommended_model: String,
+    pub dim: usize,
+    pub space_signature: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matching_preset: Option<&'static str>,
+    #[serde(default)]
+    pub is_active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedLocalLlm {
+    pub url: String,
+    pub runtime: &'static str,
+    pub model_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_ctx: Option<usize>,
+    pub model_count: usize,
+    #[serde(default)]
+    pub is_active: bool,
+}
+
+const LOCAL_LLM_DISCOVERY_PORTS: &[(&str, u16)] = &[
+    ("llama.cpp / TabbyAPI", 8080),
+    ("TabbyAPI", 5000),
+    ("LM Studio", 1234),
+    ("vLLM / SGLang", 8000),
+    ("llama.cpp", 8081),
+];
+
+fn extract_max_ctx_from_model_json(v: &Value) -> Option<usize> {
+    let candidates = [
+        v.get("max_model_len"),
+        v.get("context_length"),
+        v.get("max_context_length"),
+        v.get("max_seq_len"),
+        v.get("n_ctx"),
+        v.get("n_ctx_train"),
+        v.get("parameters").and_then(|p| p.get("max_seq_len")),
+        v.get("meta").and_then(|m| m.get("n_ctx_train")),
+    ];
+    for c in candidates {
+        if let Some(n) = c.and_then(Value::as_u64) {
+            if let Ok(u) = usize::try_from(n) {
+                if (512..=10_000_000).contains(&u) {
+                    return Some(u);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn match_preset_for_signature(sig: Option<&str>, embed_url: &str) -> Option<&'static str> {
+    let s = sig?.trim().to_ascii_lowercase();
+    if s.is_empty() || s == "auto" {
+        return None;
+    }
+    if s == "harrier-oss-v1-0.6b" || s.contains("harrier-oss-v1-0.6b") {
+        Some("harrier-q4")
+    } else if s == "qwen3-embedding-0.6b" || (s.contains("qwen3-embedding") && s.contains("0.6b")) {
+        if embed_url.contains(":11434") {
+            Some("ollama-qwen3")
+        } else {
+            Some("qwen3-q8")
+        }
+    } else if s == "bge-m3" || s.starts_with("bge-m3") {
+        Some("bge-m3-q8")
+    } else {
+        None
+    }
+}
+
+fn is_likely_embedding_model_name(name: &str) -> bool {
+    crate::embed::looks_like_embedding_model(name)
+}
+
+fn local_discovery_hosts(in_docker: bool) -> &'static [&'static str] {
+    if in_docker {
+        &[
+            "127.0.0.1",
+            "host.docker.internal",
+            "host.containers.internal",
+        ]
+    } else {
+        &["127.0.0.1"]
+    }
+}
+
+fn is_sfoltire_gateway_health(body: &Value) -> bool {
+    body.get("active_flags").is_some()
+        && body.get("db_ok").is_some()
+        && body.get("embedding").is_some()
+}
+
+fn is_allowed_local_adopt_url(raw_url: &str, in_docker: bool) -> Option<String> {
+    let parsed = reqwest::Url::parse(raw_url.trim()).ok()?;
+    if parsed.scheme() != "http" {
+        return None;
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    if !matches!(parsed.path(), "" | "/" | "/v1" | "/v1/") {
+        return None;
+    }
+    let port = parsed.port()?;
+    let host = parsed.host_str()?.trim_end_matches('.');
+    let is_lo = host == "127.0.0.1"
+        || host.eq_ignore_ascii_case("localhost")
+        || host == "[::1]"
+        || host == "::1";
+    let is_container_host = in_docker
+        && (host.eq_ignore_ascii_case("host.docker.internal")
+            || host.eq_ignore_ascii_case("host.containers.internal"));
+    if !is_lo && !is_container_host {
+        return None;
+    }
+    let canon_host = if host == "::1" || host == "[::1]" {
+        "[::1]".to_string()
+    } else {
+        host.to_ascii_lowercase()
+    };
+    Some(format!("http://{canon_host}:{port}/v1"))
+}
+
+#[cfg(test)]
+fn is_strict_loopback_http_embed_url(raw_url: &str) -> Option<String> {
+    is_allowed_local_adopt_url(raw_url, false)
+}
+
+fn is_docker_bundled_embedder_host(raw_url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(raw_url.trim()).ok()?;
+    if parsed.scheme() != "http" {
+        return None;
+    }
+    let host = parsed.host_str()?.trim_end_matches('.');
+    if host.eq_ignore_ascii_case("embedder") || host.eq_ignore_ascii_case("embedder-tei") {
+        Some(host.to_ascii_lowercase())
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -902,6 +1069,18 @@ pub async fn is_local_port_listening(port: u16) -> bool {
     .is_ok_and(|res| res.is_ok())
 }
 
+async fn is_host_port_listening(host: &str, port: u16) -> bool {
+    if host == "127.0.0.1" {
+        return is_local_port_listening(port).await;
+    }
+    tokio::time::timeout(
+        Duration::from_millis(250),
+        tokio::net::TcpStream::connect((host, port)),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok())
+}
+
 fn compute_file_sha256_blocking(path: &Path) -> std::io::Result<String> {
     let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
@@ -1314,6 +1493,7 @@ impl Default for StatusProgress {
 
 struct ManagedChildEntry {
     run_id: Option<u64>,
+    port: u16,
     child: tokio::process::Child,
 }
 
@@ -1324,6 +1504,8 @@ pub struct EmbedderManager {
     task_handle: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     managed_child: tokio::sync::Mutex<Option<ManagedChildEntry>>,
     ollama_probe_cache: Mutex<Option<(Instant, bool)>>,
+    local_discovery_cache: Mutex<Option<(Instant, Vec<DetectedLocalEmbedder>)>>,
+    local_llm_discovery_cache: Mutex<Option<(Instant, Vec<DetectedLocalLlm>)>>,
 }
 
 impl Default for EmbedderManager {
@@ -1341,6 +1523,8 @@ impl EmbedderManager {
             task_handle: tokio::sync::Mutex::new(None),
             managed_child: tokio::sync::Mutex::new(None),
             ollama_probe_cache: Mutex::new(None),
+            local_discovery_cache: Mutex::new(None),
+            local_llm_discovery_cache: Mutex::new(None),
         }
     }
 
@@ -1352,6 +1536,12 @@ impl EmbedderManager {
         }
         if let Ok(mut c) = self.ollama_probe_cache.lock() {
             *c = None;
+        }
+        if let Ok(mut d) = self.local_discovery_cache.lock() {
+            *d = None;
+        }
+        if let Ok(mut l) = self.local_llm_discovery_cache.lock() {
+            *l = None;
         }
     }
 
@@ -1374,6 +1564,68 @@ impl EmbedderManager {
     pub fn total_ram_mb(&self) -> Option<u64> {
         let opts = self.options_snapshot();
         opts.total_ram_mb_override.or_else(probe_total_ram_mb)
+    }
+
+    /// True while an in-UI download/extraction/launch pipeline is actively running.
+    pub fn is_install_in_flight(&self) -> bool {
+        self.progress
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .in_flight
+    }
+
+    async fn managed_child_matches_url(&self, target_url: &str) -> bool {
+        let mut guard = self.managed_child.lock().await;
+        let Some(entry) = guard.as_mut() else {
+            return false;
+        };
+        if !matches!(entry.child.try_wait(), Ok(None)) {
+            *guard = None;
+            return false;
+        }
+        let managed_url = format!("http://127.0.0.1:{}/v1", entry.port);
+        crate::config::same_host_port(&managed_url, target_url)
+    }
+
+    fn remove_saved_embedder_json_files(&self) {
+        let opts = self.options_snapshot();
+        let _ = std::fs::remove_file(opts.exe_dir.join("embedder.json"));
+        let _ = std::fs::remove_file(opts.data_dir.join("embedder.json"));
+    }
+
+    /// Stop any gateway-managed `llama-server` child and remove stale `embedder.json`
+    /// descriptors when adopting an external embedder so reboot/tray supervision will
+    /// never respawn a competing local worker on the old port.
+    async fn stop_managed_embedder_if_external(&self, target_url: &str) {
+        if self.managed_child_matches_url(target_url).await {
+            return;
+        }
+        self.terminate_managed_child().await;
+        self.remove_saved_embedder_json_files();
+    }
+
+    /// Keep managed `llama-server` child and `embedder.json` coherent when settings
+    /// are edited manually via `POST /v1/settings` (e.g., disabling vectors or
+    /// pointing `embed_url` at a different host/port).
+    pub async fn reconcile_managed_child_for_config(&self, cfg: &Config) {
+        if !cfg.embed_enabled {
+            self.terminate_managed_child().await;
+            return;
+        }
+        if !self.managed_child_matches_url(&cfg.embed_url).await {
+            self.terminate_managed_child().await;
+        }
+        let opts = self.options_snapshot();
+        let saved_raw = std::fs::read_to_string(opts.exe_dir.join("embedder.json"))
+            .or_else(|_| std::fs::read_to_string(opts.data_dir.join("embedder.json")));
+        if let Ok(raw) = saved_raw {
+            if let Some(desc) = parse_embedder_json(&raw) {
+                let saved_url = format!("http://127.0.0.1:{}/v1", desc.port);
+                if !crate::config::same_host_port(&saved_url, &cfg.embed_url) {
+                    self.remove_saved_embedder_json_files();
+                }
+            }
+        }
     }
 
     /// PID of the currently running gateway-spawned `llama-server` child, if any.
@@ -1413,24 +1665,649 @@ impl EmbedderManager {
         ok
     }
 
+    async fn probe_local_dedicated_embedder(
+        http: &reqwest::Client,
+        port: u16,
+    ) -> Option<DetectedLocalEmbedder> {
+        Self::probe_dedicated_embedder_at(http, "127.0.0.1", port).await
+    }
+
+    async fn probe_dedicated_embedder_at(
+        http: &reqwest::Client,
+        host: &str,
+        port: u16,
+    ) -> Option<DetectedLocalEmbedder> {
+        if !is_host_port_listening(host, port).await {
+            return None;
+        }
+        let root = format!("http://{host}:{port}");
+        let v1_url = format!("{root}/v1");
+        let mut model_id: Option<String> = None;
+        let mut dim: usize = 1024;
+        let mut health_ok = false;
+
+        if let Ok(resp) = http
+            .get(format!("{root}/health"))
+            .timeout(Duration::from_millis(450))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                health_ok = true;
+                if let Ok(body) = resp.json::<Value>().await {
+                    model_id = body
+                        .get("model")
+                        .or_else(|| body.get("model_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    if let Some(d) = body.get("dimensions").and_then(Value::as_u64) {
+                        dim = usize::try_from(d).unwrap_or(1024);
+                    }
+                }
+            }
+        }
+
+        if model_id.is_none() {
+            if let Ok(resp) = http
+                .get(format!("{v1_url}/models"))
+                .timeout(Duration::from_millis(450))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(body) = resp.json::<Value>().await {
+                        if let Some(arr) = body.get("data").and_then(Value::as_array) {
+                            // Only treat `/v1/models` alone (without `/health` 200) as a
+                            // dedicated embedder when the listed model looks like an
+                            // embedding model or `/health` already succeeded.
+                            for entry in arr {
+                                let Some(id) = entry
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                else {
+                                    continue;
+                                };
+                                let has_dim = entry.get("dimensions").and_then(Value::as_u64);
+                                if health_ok
+                                    || has_dim.is_some()
+                                    || is_likely_embedding_model_name(id)
+                                {
+                                    model_id = Some(id.to_owned());
+                                    if let Some(d) = has_dim {
+                                        dim = usize::try_from(d).unwrap_or(1024);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if model_id.is_none() && health_ok {
+            if let Ok(resp) = http
+                .get(format!("{root}/info"))
+                .timeout(Duration::from_millis(450))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(body) = resp.json::<Value>().await {
+                        model_id = body
+                            .get("model_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                    }
+                }
+            }
+        }
+
+        let resolved = model_id?;
+        let sig = crate::embed::embed_space_signature(&resolved);
+        let matching_preset = match_preset_for_signature(Some(&sig), &v1_url);
+        let runtime = if port == 8084 {
+            "TEI / Dedicated"
+        } else {
+            "Dedicated 1024d"
+        };
+        Some(DetectedLocalEmbedder {
+            url: v1_url,
+            runtime: runtime.to_string(),
+            model_id: resolved,
+            recommended_model: "auto".to_string(),
+            dim,
+            space_signature: sig,
+            matching_preset,
+            is_active: false,
+        })
+    }
+
+    async fn probe_lmstudio_embedders_at(
+        http: &reqwest::Client,
+        host: &str,
+        port: u16,
+    ) -> Vec<DetectedLocalEmbedder> {
+        if !is_host_port_listening(host, port).await {
+            return Vec::new();
+        }
+        let v1_url = format!("http://{host}:{port}/v1");
+        let Ok(resp) = http
+            .get(format!("{v1_url}/models"))
+            .timeout(Duration::from_millis(450))
+            .send()
+            .await
+        else {
+            return Vec::new();
+        };
+        if !resp.status().is_success() {
+            return Vec::new();
+        }
+        let Ok(body) = resp.json::<Value>().await else {
+            return Vec::new();
+        };
+        let Some(arr) = body.get("data").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in arr {
+            let Some(id) = entry
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if !is_likely_embedding_model_name(id) {
+                continue;
+            }
+            let dim = entry
+                .get("dimensions")
+                .and_then(Value::as_u64)
+                .and_then(|d| usize::try_from(d).ok())
+                .unwrap_or(1024);
+            let sig = crate::embed::embed_space_signature(id);
+            let matching_preset = match_preset_for_signature(Some(&sig), &v1_url);
+            out.push(DetectedLocalEmbedder {
+                url: v1_url.clone(),
+                runtime: "LM Studio".to_string(),
+                model_id: id.to_string(),
+                recommended_model: id.to_string(),
+                dim,
+                space_signature: sig,
+                matching_preset,
+                is_active: false,
+            });
+        }
+        out
+    }
+
+    async fn probe_ollama_embedders_at(
+        http: &reqwest::Client,
+        ollama_base: String,
+    ) -> (bool, Vec<DetectedLocalEmbedder>) {
+        let tags_url = format!("{ollama_base}/api/tags");
+        let Ok(resp) = http
+            .get(&tags_url)
+            .timeout(Duration::from_millis(450))
+            .send()
+            .await
+        else {
+            return (false, Vec::new());
+        };
+        if !resp.status().is_success() {
+            return (false, Vec::new());
+        }
+        let mut out = Vec::new();
+        if let Ok(body) = resp.json::<Value>().await {
+            if let Some(models) = body.get("models").and_then(Value::as_array) {
+                let ollama_v1 = format!("{ollama_base}/v1");
+                for m in models {
+                    let Some(name) = m
+                        .get("name")
+                        .or_else(|| m.get("model"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    if is_likely_embedding_model_name(name) {
+                        let sig = crate::embed::embed_space_signature(name);
+                        let matching_preset = match_preset_for_signature(Some(&sig), &ollama_v1);
+                        out.push(DetectedLocalEmbedder {
+                            url: ollama_v1.clone(),
+                            runtime: "Ollama".to_string(),
+                            model_id: name.to_string(),
+                            recommended_model: name.to_string(),
+                            dim: 1024,
+                            space_signature: sig,
+                            matching_preset,
+                            is_active: false,
+                        });
+                    }
+                }
+            }
+        }
+        (true, out)
+    }
+
+    pub async fn detect_local_embedders(
+        &self,
+        http: &reqwest::Client,
+        force_refresh: bool,
+    ) -> Vec<DetectedLocalEmbedder> {
+        let in_docker = self.is_in_docker();
+        if !force_refresh {
+            if let Ok(guard) = self.local_discovery_cache.lock() {
+                if let Some((at, ref cached)) = *guard {
+                    if at.elapsed() < Duration::from_secs(5) {
+                        return cached.clone();
+                    }
+                }
+            }
+        }
+
+        let opts = self.options_snapshot();
+        let candidate_hosts = local_discovery_hosts(in_docker);
+        let mut candidate_ports = vec![opts.embedder_port];
+        for extra_port in [8084u16, 8085u16] {
+            if !candidate_ports.contains(&extra_port) {
+                candidate_ports.push(extra_port);
+            }
+        }
+
+        let mut dedicated_futs = Vec::new();
+        for &port in &candidate_ports {
+            for &host in candidate_hosts {
+                dedicated_futs.push(async move {
+                    (
+                        port,
+                        Self::probe_dedicated_embedder_at(http, host, port).await,
+                    )
+                });
+            }
+        }
+
+        let mut lmstudio_futs = Vec::new();
+        for &host in candidate_hosts {
+            lmstudio_futs.push(Self::probe_lmstudio_embedders_at(http, host, 1234));
+        }
+
+        let mut ollama_bases = vec![opts.ollama_base_url.trim_end_matches('/').to_string()];
+        if in_docker {
+            for host in ["host.docker.internal", "host.containers.internal"] {
+                let container_ollama = format!("http://{host}:11434");
+                if !ollama_bases.iter().any(|b| b == &container_ollama) {
+                    ollama_bases.push(container_ollama);
+                }
+            }
+        }
+        let ollama_futs = ollama_bases
+            .into_iter()
+            .map(|base| Self::probe_ollama_embedders_at(http, base));
+
+        // Run all local TCP/HTTP probes concurrently so worst-case latency stays
+        // bounded (~450ms) on Windows, macOS, Linux, and Docker bridge hosts.
+        let (dedicated_res, lmstudio_res, ollama_res) = tokio::join!(
+            futures_util::future::join_all(dedicated_futs),
+            futures_util::future::join_all(lmstudio_futs),
+            futures_util::future::join_all(ollama_futs),
+        );
+
+        let mut found = Vec::new();
+        let mut seen_dedicated: std::collections::HashSet<(u16, String)> =
+            std::collections::HashSet::new();
+        for (port, maybe_det) in dedicated_res {
+            if let Some(det) = maybe_det {
+                if seen_dedicated.insert((port, det.space_signature.clone())) {
+                    found.push(det);
+                }
+            }
+        }
+
+        let mut seen_multi: std::collections::HashSet<(String, String, String)> =
+            std::collections::HashSet::new();
+        for batch in lmstudio_res {
+            for det in batch {
+                if seen_multi.insert((
+                    det.runtime.clone(),
+                    det.model_id.clone(),
+                    det.space_signature.clone(),
+                )) {
+                    found.push(det);
+                }
+            }
+        }
+
+        for (ok, batch) in ollama_res {
+            if ok && !in_docker {
+                if let Ok(mut guard) = self.ollama_probe_cache.lock() {
+                    *guard = Some((Instant::now(), true));
+                }
+            }
+            for det in batch {
+                if seen_multi.insert((
+                    det.runtime.clone(),
+                    det.model_id.clone(),
+                    det.space_signature.clone(),
+                )) {
+                    found.push(det);
+                }
+            }
+        }
+
+        if let Ok(mut guard) = self.local_discovery_cache.lock() {
+            *guard = Some((Instant::now(), found.clone()));
+        }
+        found
+    }
+
+    async fn probe_local_openai_llm_at(
+        http: &reqwest::Client,
+        host: &str,
+        port: u16,
+        default_runtime: &'static str,
+    ) -> Option<DetectedLocalLlm> {
+        if !is_host_port_listening(host, port).await {
+            return None;
+        }
+        let root = format!("http://{host}:{port}");
+        let v1_url = format!("{root}/v1");
+
+        // Concurrently probe `/health` to reject sibling `sfoltire` gateways (which
+        // also expose `/v1/models` and would otherwise create a proxy feedback loop).
+        let sibling_check = async {
+            let Ok(resp) = http
+                .get(format!("{root}/health"))
+                .timeout(Duration::from_millis(300))
+                .send()
+                .await
+            else {
+                return false;
+            };
+            if !resp.status().is_success() {
+                return false;
+            }
+            resp.json::<Value>()
+                .await
+                .is_ok_and(|body| is_sfoltire_gateway_health(&body))
+        };
+
+        let models_check = async {
+            // TabbyAPI exposes active model + `parameters.max_seq_len` on `/v1/model`.
+            if matches!(port, 5000 | 8080) {
+                if let Ok(resp) = http
+                    .get(format!("{v1_url}/model"))
+                    .timeout(Duration::from_millis(450))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(body) = resp.json::<Value>().await {
+                            if let Some(id) = body
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty() && !is_likely_embedding_model_name(s))
+                            {
+                                return Some(DetectedLocalLlm {
+                                    url: v1_url.clone(),
+                                    runtime: "TabbyAPI",
+                                    model_id: id.to_string(),
+                                    max_ctx: extract_max_ctx_from_model_json(&body),
+                                    model_count: 1,
+                                    is_active: false,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            let resp = http
+                .get(format!("{v1_url}/models"))
+                .timeout(Duration::from_millis(450))
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let body = resp.json::<Value>().await.ok()?;
+            let arr = body.get("data").and_then(Value::as_array)?;
+            let mut chat_models: Vec<(String, Option<usize>)> = Vec::new();
+            for entry in arr {
+                let Some(id) = entry
+                    .get("id")
+                    .or_else(|| entry.get("model"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if is_likely_embedding_model_name(id) {
+                    continue;
+                }
+                chat_models.push((id.to_string(), extract_max_ctx_from_model_json(entry)));
+            }
+            let (first_id, first_ctx) = chat_models.first()?.clone();
+            Some(DetectedLocalLlm {
+                url: v1_url.clone(),
+                runtime: default_runtime,
+                model_id: first_id,
+                max_ctx: first_ctx,
+                model_count: chat_models.len(),
+                is_active: false,
+            })
+        };
+
+        let (is_sibling_sfoltire, detected) = tokio::join!(sibling_check, models_check);
+        if is_sibling_sfoltire {
+            return None;
+        }
+        detected
+    }
+
+    async fn probe_local_ollama_llm_at(
+        http: &reqwest::Client,
+        ollama_base: String,
+    ) -> Option<DetectedLocalLlm> {
+        let tags_url = format!("{ollama_base}/api/tags");
+        let resp = http
+            .get(&tags_url)
+            .timeout(Duration::from_millis(450))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body = resp.json::<Value>().await.ok()?;
+        let models = body.get("models").and_then(Value::as_array)?;
+        let chat_names: Vec<String> = models
+            .iter()
+            .filter_map(|m| {
+                m.get("name")
+                    .or_else(|| m.get("model"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !is_likely_embedding_model_name(s))
+                    .map(str::to_owned)
+            })
+            .collect();
+        let first = chat_names.first()?.clone();
+        Some(DetectedLocalLlm {
+            url: format!("{ollama_base}/v1"),
+            runtime: "Ollama",
+            model_id: first,
+            max_ctx: None,
+            model_count: chat_names.len(),
+            is_active: false,
+        })
+    }
+
+    /// Discover OpenAI-compatible local LLM servers running on this machine (or
+    /// `host.docker.internal` inside Docker): TabbyAPI, llama.cpp, LM Studio, vLLM,
+    /// and Ollama. Excludes the gateway's own bind port and embedding-only endpoints.
+    pub async fn detect_local_llms(
+        &self,
+        http: &reqwest::Client,
+        gateway_port: u16,
+        force_refresh: bool,
+    ) -> Vec<DetectedLocalLlm> {
+        let in_docker = self.is_in_docker();
+        if !force_refresh {
+            if let Ok(guard) = self.local_llm_discovery_cache.lock() {
+                if let Some((at, ref cached)) = *guard {
+                    if at.elapsed() < Duration::from_secs(5) {
+                        return cached.clone();
+                    }
+                }
+            }
+        }
+
+        let opts = self.options_snapshot();
+        let candidate_hosts = local_discovery_hosts(in_docker);
+
+        let mut openai_futs = Vec::new();
+        for &(runtime_label, port) in LOCAL_LLM_DISCOVERY_PORTS {
+            if port == gateway_port || port == opts.embedder_port {
+                continue;
+            }
+            for &host in candidate_hosts {
+                openai_futs.push(async move {
+                    (
+                        port,
+                        Self::probe_local_openai_llm_at(http, host, port, runtime_label).await,
+                    )
+                });
+            }
+        }
+
+        let mut ollama_bases = vec![opts.ollama_base_url.trim_end_matches('/').to_string()];
+        if in_docker {
+            for host in ["host.docker.internal", "host.containers.internal"] {
+                let container_ollama = format!("http://{host}:11434");
+                if !ollama_bases.iter().any(|b| b == &container_ollama) {
+                    ollama_bases.push(container_ollama);
+                }
+            }
+        }
+        let ollama_futs = ollama_bases
+            .into_iter()
+            .map(|base| Self::probe_local_ollama_llm_at(http, base));
+
+        let (openai_res, ollama_res) = tokio::join!(
+            futures_util::future::join_all(openai_futs),
+            futures_util::future::join_all(ollama_futs),
+        );
+
+        let mut found = Vec::new();
+        let mut seen: std::collections::HashSet<(u16, String)> = std::collections::HashSet::new();
+        for (port, maybe_llm) in openai_res {
+            if let Some(llm) = maybe_llm {
+                if seen.insert((port, llm.model_id.clone())) {
+                    found.push(llm);
+                }
+            }
+        }
+        for llm in ollama_res.into_iter().flatten() {
+            if seen.insert((11434, llm.model_id.clone())) {
+                found.push(llm);
+            }
+        }
+
+        if let Ok(mut guard) = self.local_llm_discovery_cache.lock() {
+            *guard = Some((Instant::now(), found.clone()));
+        }
+        found
+    }
+
+    /// Unified local service inventory for the Settings modal (`GET /v1/local-services`).
+    pub async fn local_services_json(&self, gw: &Gateway, force_refresh: bool) -> Value {
+        let cfg = gw.config();
+        let in_docker = self.is_in_docker();
+        let (embed_tel, mut embedders, mut llms) = tokio::join!(
+            tokio::time::timeout(Duration::from_millis(900), gw.embed_telemetry(false)),
+            self.detect_local_embedders(&gw.http, force_refresh),
+            self.detect_local_llms(&gw.http, cfg.bind.port(), force_refresh),
+        );
+        let embed_tel = embed_tel.unwrap_or_default();
+        let currently_healthy = cfg.embed_enabled && embed_tel.ok;
+        let active_sig = currently_healthy
+            .then(|| embed_tel.space_signature.clone())
+            .flatten();
+
+        for det in &mut embedders {
+            det.is_active = currently_healthy
+                && crate::config::same_host_port(&cfg.embed_url, &det.url)
+                && (det.recommended_model == "auto"
+                    || active_sig.as_deref() == Some(det.space_signature.as_str()));
+        }
+        for llm in &mut llms {
+            llm.is_active = crate::config::same_host_port(&cfg.upstream_url, &llm.url);
+        }
+
+        json!({
+            "in_docker": in_docker,
+            "active_upstream_url": cfg.upstream_url,
+            "active_embed_url": cfg.embed_url,
+            "embedders": embedders,
+            "llms": llms,
+        })
+    }
+
     pub async fn status_json(&self, gw: &Gateway) -> Value {
         let cfg = gw.config();
         let in_docker = self.is_in_docker();
         let free_disk_mb = self.free_disk_mb();
         let total_ram_mb = self.total_ram_mb();
         let low_ram_advisory = total_ram_mb.is_some_and(|mb| mb > 0 && mb < LOW_RAM_ADVISORY_MB);
-        let (ollama_detected, embed_tel) = tokio::join!(
+        let (ollama_detected, embed_tel, mut detected_local) = tokio::join!(
             self.detect_ollama(&gw.http),
             tokio::time::timeout(Duration::from_millis(1200), gw.embed_telemetry(false)),
+            self.detect_local_embedders(&gw.http, false),
         );
         let embed_tel = embed_tel.unwrap_or_default();
+        let currently_healthy = cfg.embed_enabled && embed_tel.ok;
+        let active_model_id = currently_healthy
+            .then(|| {
+                embed_tel
+                    .resolved_model
+                    .clone()
+                    .or_else(|| embed_tel.model.clone())
+            })
+            .flatten();
+        let active_space_signature = currently_healthy
+            .then(|| embed_tel.space_signature.clone())
+            .flatten();
+        let active_matching_preset = if currently_healthy {
+            match_preset_for_signature(active_space_signature.as_deref(), &cfg.embed_url)
+        } else {
+            None
+        };
+        for det in &mut detected_local {
+            det.is_active = currently_healthy
+                && crate::config::same_host_port(&cfg.embed_url, &det.url)
+                && (det.recommended_model == "auto"
+                    || active_space_signature.as_deref() == Some(det.space_signature.as_str()));
+        }
 
         let (
             raw_state,
-            active_preset,
+            mut active_preset,
             mut model_id,
-            bytes_downloaded,
-            bytes_total,
+            mut bytes_downloaded,
+            mut bytes_total,
             mut pct,
             mut message,
         ) = {
@@ -1446,10 +2323,20 @@ impl EmbedderManager {
             )
         };
 
-        let effective_state = if raw_state == EmbedderInstallState::Idle {
-            if cfg.embed_enabled && embed_tel.ok {
+        // A canceled (or never-started) install must NOT mask an embedder that is
+        // already healthy: report it as `ready` so the UI collapses into the active row.
+        let effective_state = if currently_healthy && raw_state == EmbedderInstallState::Canceled {
+            active_preset = active_matching_preset.map(str::to_owned);
+            model_id = active_model_id.clone();
+            bytes_downloaded = 0;
+            bytes_total = 0;
+            pct = 100.0;
+            message.clear();
+            EmbedderInstallState::Ready
+        } else if raw_state == EmbedderInstallState::Idle {
+            if currently_healthy {
                 if model_id.is_none() {
-                    model_id = embed_tel.resolved_model.clone().or(embed_tel.model.clone());
+                    model_id = active_model_id.clone();
                 }
                 pct = 100.0;
                 EmbedderInstallState::Ready
@@ -1470,6 +2357,10 @@ impl EmbedderManager {
             "state": effective_state.as_str(),
             "preset": active_preset,
             "model_id": model_id,
+            "active_model_id": active_model_id,
+            "active_space_signature": active_space_signature,
+            "active_matching_preset": active_matching_preset,
+            "detected_local_embedders": detected_local,
             "bytes_downloaded": bytes_downloaded,
             "bytes_total": bytes_total,
             "pct": (pct * 10.0).round() / 10.0,
@@ -1545,6 +2436,101 @@ impl EmbedderManager {
         // atomically before a new install can start (`JD-C-004`).
         let _op_guard = self.op_lock.lock().await;
 
+        // Fast zero-download path: if the requested preset's model is ALREADY running
+        // and healthy on the active endpoint (or discovered running locally on a real host),
+        // adopt it immediately without re-downloading hundreds of MiB!
+        {
+            let g_busy = self
+                .progress
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .in_flight;
+            if g_busy {
+                return Err(GatewayError::Conflict(
+                    "an embedder installation is already in progress".to_string(),
+                ));
+            }
+        }
+        let live_tel = tokio::time::timeout(Duration::from_millis(900), gw.embed_telemetry(false))
+            .await
+            .unwrap_or_default();
+        if cfg.embed_enabled
+            && live_tel.ok
+            && match_preset_for_signature(live_tel.space_signature.as_deref(), &cfg.embed_url)
+                == Some(preset.as_str())
+        {
+            let active_label = live_tel
+                .resolved_model
+                .or(live_tel.model)
+                .unwrap_or_else(|| preset.model_id().to_string());
+            {
+                let mut g = self.progress.lock().unwrap_or_else(|p| p.into_inner());
+                g.state = EmbedderInstallState::Ready;
+                g.active_preset = Some(preset.as_str().to_string());
+                g.model_id = Some(active_label.clone());
+                g.bytes_downloaded = 0;
+                g.bytes_total = 0;
+                g.pct = 100.0;
+                g.message = format!(
+                    "Using already-active local embedder {active_label} at {} (0 MB downloaded).",
+                    cfg.embed_url
+                );
+            }
+            trigger_backfill_if_needed(gw).await;
+            return Ok(json!({
+                "accepted": true,
+                "adopted_existing": true,
+                "state": "ready",
+                "preset": preset.as_str(),
+                "model_id": active_label,
+                "embed_url": cfg.embed_url,
+            }));
+        }
+
+        if !self.options_snapshot().skip_system_llama_lookup {
+            let detected = self.detect_local_embedders(&gw.http, true).await;
+            if let Some(hit) = detected
+                .into_iter()
+                .find(|d| d.matching_preset == Some(preset.as_str()))
+            {
+                self.stop_managed_embedder_if_external(&hit.url).await;
+                let patch = SettingsPatch {
+                    embed_url: Some(hit.url.clone()),
+                    embed_model: Some(hit.recommended_model.clone()),
+                    embed_dim: Some(hit.dim.max(64)),
+                    embed_enabled: Some(true),
+                    ..Default::default()
+                };
+                crate::settings::persist_and_apply(gw, patch).await?;
+                let _ = gw.embed_telemetry(true).await;
+                trigger_backfill_if_needed(gw).await;
+                {
+                    let mut g = self.progress.lock().unwrap_or_else(|p| p.into_inner());
+                    g.state = EmbedderInstallState::Ready;
+                    g.active_preset = Some(preset.as_str().to_string());
+                    g.model_id = Some(hit.model_id.clone());
+                    g.bytes_downloaded = 0;
+                    g.bytes_total = 0;
+                    g.pct = 100.0;
+                    g.message = format!(
+                        "Connected detected local embedder {} at {} (0 MB downloaded).",
+                        hit.model_id, hit.url
+                    );
+                }
+                if let Ok(mut d) = self.local_discovery_cache.lock() {
+                    *d = None;
+                }
+                return Ok(json!({
+                    "accepted": true,
+                    "adopted_existing": true,
+                    "state": "ready",
+                    "preset": preset.as_str(),
+                    "model_id": hit.model_id,
+                    "embed_url": hit.url,
+                }));
+            }
+        }
+
         // Guard 3: Atomic single-flight check (`409 Conflict` if already running).
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let run_id = {
@@ -1582,6 +2568,206 @@ impl EmbedderManager {
             "preset": preset.as_str(),
             "model_id": preset.model_id(),
         }))
+    }
+
+    /// Adopt an already-running local embedder (`127.0.0.1` / `localhost` / `[::1]`,
+    /// plus `host.docker.internal` inside Docker) without downloading any weights.
+    pub async fn adopt_local_embedder(
+        &self,
+        gw: &Gateway,
+        headers: &HeaderMap,
+        peer: Option<SocketAddr>,
+        req: AdoptEmbedderRequest,
+    ) -> Result<Value, GatewayError> {
+        let cfg = gw.config();
+        let in_docker = self.is_in_docker();
+        let has_token = cfg
+            .api_token
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        // Always enforce SFOLTIRE_API_TOKEN when configured. On native hosts, also enforce
+        // loopback peer when bound to 0.0.0.0. Inside Docker bridge NAT, host browser hits
+        // arrive from the bridge gateway IP (same auth model as `PUT /v1/settings`), and this
+        // endpoint never downloads or executes binaries — it only points settings at a verified
+        // loopback / `host.docker.internal` embedder.
+        if has_token || !in_docker {
+            ensure_embedder_action_authorized(&cfg, headers, peer)?;
+        }
+
+        let normalized_v1 = is_allowed_local_adopt_url(&req.url, in_docker).ok_or_else(|| {
+            GatewayError::bad_request(if in_docker {
+                "only local loopback, host.docker.internal, or host.containers.internal HTTP embedder URLs (e.g. http://host.docker.internal:<port>/v1) can be adopted via this endpoint"
+            } else {
+                "only local loopback HTTP embedder URLs (http://127.0.0.1:<port>/v1) can be adopted via this endpoint"
+            })
+        })?;
+        let model_setting = req
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("auto")
+            .to_string();
+
+        let _op_guard = self.op_lock.lock().await;
+        if self.is_install_in_flight() {
+            return Err(GatewayError::Conflict(
+                "an embedder installation is already in progress".to_string(),
+            ));
+        }
+
+        let probe_cfg = Config {
+            embed_enabled: true,
+            embed_url: normalized_v1.clone(),
+            embed_model: model_setting.clone(),
+            embed_dim: 1024,
+            ..(*cfg).clone()
+        };
+        let probe_client = crate::embed::EmbedClient::from_config(&probe_cfg)?;
+        let tel = tokio::time::timeout(Duration::from_secs(3), probe_client.probe_telemetry())
+            .await
+            .map_err(|_| GatewayError::bad_request("timed out probing local embedder endpoint"))?;
+        if !tel.ok {
+            return Err(GatewayError::bad_request(format!(
+                "local embedder at {normalized_v1} is not healthy or reachable"
+            )));
+        }
+
+        self.stop_managed_embedder_if_external(&normalized_v1).await;
+
+        let resolved_model = tel
+            .resolved_model
+            .clone()
+            .or(tel.model.clone())
+            .unwrap_or_else(|| model_setting.clone());
+        let dim = tel.native_dim.unwrap_or(1024).clamp(64, 4096);
+        let patch = SettingsPatch {
+            embed_url: Some(normalized_v1.clone()),
+            embed_model: Some(model_setting),
+            embed_dim: Some(dim),
+            embed_enabled: Some(true),
+            ..Default::default()
+        };
+        crate::settings::persist_and_apply(gw, patch).await?;
+        let _ = gw.embed_telemetry(true).await;
+        trigger_backfill_if_needed(gw).await;
+
+        {
+            let mut g = self.progress.lock().unwrap_or_else(|p| p.into_inner());
+            if !g.in_flight {
+                g.state = EmbedderInstallState::Ready;
+                g.active_preset =
+                    match_preset_for_signature(tel.space_signature.as_deref(), &normalized_v1)
+                        .map(str::to_owned);
+                g.model_id = Some(resolved_model.clone());
+                g.bytes_downloaded = 0;
+                g.bytes_total = 0;
+                g.pct = 100.0;
+                g.message =
+                    format!("Connected local embedder {resolved_model} at {normalized_v1}.");
+            }
+        }
+        if let Ok(mut d) = self.local_discovery_cache.lock() {
+            *d = None;
+        }
+
+        Ok(json!({
+            "adopted": true,
+            "embed_url": normalized_v1,
+            "model_id": resolved_model,
+            "dim": dim,
+        }))
+    }
+
+    /// At `sfoltire serve` startup and periodically in the readiness watcher (native hosts
+    /// and Docker/Podman): if vector embeddings are enabled and the configured local/default
+    /// endpoint is currently offline, check whether a healthy embedder is already running on
+    /// `:8082` / `:8084` / `:8085` / LM Studio `:1234` / Ollama `:11434` (including
+    /// `host.docker.internal` / `host.containers.internal` inside containers) and auto-connect
+    /// when exactly one unambiguous candidate is found.
+    ///
+    /// Inside containers, when `SFOLTIRE_EMBED_URL` points to a bundled Compose service
+    /// (`embedder` / `embedder-tei`) whose DNS name resolves, that container is running and
+    /// simply loading weights — we leave it intact instead of hijacking it.
+    pub async fn auto_adopt_local_embedder_if_offline(&self, gw: &Gateway) -> bool {
+        if self.is_install_in_flight() {
+            return false;
+        }
+        let cfg = gw.config();
+        if !cfg.embed_enabled {
+            return false;
+        }
+        let in_docker = self.is_in_docker();
+        let bundled_docker_host = if in_docker {
+            is_docker_bundled_embedder_host(&cfg.embed_url)
+        } else {
+            None
+        };
+        let eligible_offline_url = is_allowed_local_adopt_url(&cfg.embed_url, in_docker).is_some()
+            || bundled_docker_host.is_some();
+        if !eligible_offline_url {
+            return false;
+        }
+        let current = tokio::time::timeout(Duration::from_millis(1200), gw.embed_telemetry(true))
+            .await
+            .unwrap_or_default();
+        if current.ok {
+            return false;
+        }
+        if let Some(service_host) = bundled_docker_host {
+            let resolves = tokio::time::timeout(
+                Duration::from_millis(300),
+                tokio::net::lookup_host((service_host.as_str(), 80)),
+            )
+            .await
+            .is_ok_and(|res| res.is_ok());
+            if resolves {
+                return false;
+            }
+        }
+        let detected = self.detect_local_embedders(&gw.http, true).await;
+        // Only auto-connect when exactly ONE candidate is unambiguous; with several
+        // running embedders the user picks explicitly from the Settings card.
+        if detected.len() != 1 {
+            return false;
+        }
+        let Some(first) = detected.into_iter().next() else {
+            return false;
+        };
+        self.stop_managed_embedder_if_external(&first.url).await;
+        let patch = SettingsPatch {
+            embed_url: Some(first.url.clone()),
+            embed_model: Some(first.recommended_model.clone()),
+            embed_dim: Some(first.dim.clamp(64, 4096)),
+            embed_enabled: Some(true),
+            ..Default::default()
+        };
+        if let Err(err) = crate::settings::persist_and_apply(gw, patch).await {
+            tracing::warn!(error = %err, "auto-adopt local embedder settings save skipped");
+            return false;
+        }
+        {
+            let mut g = self.progress.lock().unwrap_or_else(|p| p.into_inner());
+            if !g.in_flight {
+                g.state = EmbedderInstallState::Ready;
+                g.active_preset = first.matching_preset.map(str::to_owned);
+                g.model_id = Some(first.model_id.clone());
+                g.bytes_downloaded = 0;
+                g.bytes_total = 0;
+                g.pct = 100.0;
+                g.message.clear();
+            }
+        }
+        if let Ok(mut d) = self.local_discovery_cache.lock() {
+            *d = None;
+        }
+        tracing::info!(
+            url = %first.url,
+            model = %first.model_id,
+            "auto-detected and connected running local embedder"
+        );
+        true
     }
 
     pub async fn cancel_install(
@@ -2192,15 +3378,6 @@ impl EmbedderManager {
             ),
         );
 
-        let descriptor = EmbedderJsonDescriptor::new_llama_server(
-            &llama_bin,
-            &model_dest,
-            opts.embedder_port,
-            preset.pooling(),
-        );
-        write_embedder_json_atomic(&opts.exe_dir, &opts.data_dir, &descriptor)
-            .map_err(|e| InstallFailure::Error(format!("failed to write embedder.json: {e}")))?;
-
         // If this EmbedderManager previously spawned a child (preset switch), stop it
         // cleanly before checking whether an external supervisor owns the port.
         if self.managed_child_pid().await.is_some() {
@@ -2213,15 +3390,56 @@ impl EmbedderManager {
             }
         }
 
-        let mut spawned_this_run = false;
+        // If `opts.embedder_port` is already occupied by an external service:
+        // - If it serves the SAME model family (or generic/unknown signature, e.g. tray
+        //   already booted it), reuse `opts.embedder_port` without double-spawning!
+        // - If it serves a DIFFERENT external model (e.g. external Harrier on :8082 while
+        //   the user explicitly requested switching to Qwen3 or BGE-M3), pick a free local
+        //   port (`8085..=8095`) so the external service on :8082 is left untouched and
+        //   sfoltire genuinely switches to the newly installed model!
+        let mut chosen_port = opts.embedder_port;
         let mut external_listener_reused = false;
         if is_local_port_listening(opts.embedder_port).await {
-            external_listener_reused = true;
-            tracing::info!(
-                port = opts.embedder_port,
-                "embedder port already listening externally; skipping duplicate llama-server spawn"
-            );
-        } else {
+            let ext_probe =
+                Self::probe_local_dedicated_embedder(&dl_client, opts.embedder_port).await;
+            let conflicts_with_different_model = ext_probe.as_ref().is_some_and(|det| {
+                !det.space_signature.is_empty()
+                    && det.space_signature != "auto"
+                    && det.space_signature != preset.expected_space_signature()
+            });
+            if conflicts_with_different_model {
+                chosen_port = pick_free_local_embedder_port(8085..=8095).await.ok_or_else(|| {
+                    InstallFailure::Error(format!(
+                        "port {} is occupied by another embedder and no free fallback port in 8085..8095 was available",
+                        opts.embedder_port
+                    ))
+                })?;
+                tracing::info!(
+                    busy_port = opts.embedder_port,
+                    chosen_port,
+                    preset = preset.as_str(),
+                    "default embedder port occupied by a different model; spawning on free local port"
+                );
+            } else {
+                external_listener_reused = true;
+                tracing::info!(
+                    port = opts.embedder_port,
+                    "embedder port already listening with compatible service; skipping duplicate llama-server spawn"
+                );
+            }
+        }
+
+        let descriptor = EmbedderJsonDescriptor::new_llama_server(
+            &llama_bin,
+            &model_dest,
+            chosen_port,
+            preset.pooling(),
+        );
+        write_embedder_json_atomic(&opts.exe_dir, &opts.data_dir, &descriptor)
+            .map_err(|e| InstallFailure::Error(format!("failed to write embedder.json: {e}")))?;
+
+        let mut spawned_this_run = false;
+        if !external_listener_reused {
             self.spawn_llama_child(&llama_bin, &descriptor, &opts, Some(run_id))
                 .await
                 .map_err(InstallFailure::Error)?;
@@ -2229,8 +3447,8 @@ impl EmbedderManager {
         }
 
         let post_spawn = async {
-            // Poll `http://127.0.0.1:<port>/health` until HTTP 200.
-            let health_url = format!("http://127.0.0.1:{}/health", opts.embedder_port);
+            // Poll `http://127.0.0.1:<chosen_port>/health` until HTTP 200.
+            let health_url = format!("http://127.0.0.1:{chosen_port}/health");
             let probe_client = reqwest::Client::builder()
                 .timeout(Duration::from_millis(1200))
                 .build()
@@ -2270,12 +3488,11 @@ impl EmbedderManager {
 
             if !ready {
                 return Err(InstallFailure::Error(format!(
-                    "embedder on 127.0.0.1:{} did not pass /health within 60s",
-                    opts.embedder_port
+                    "embedder on 127.0.0.1:{chosen_port} did not pass /health within 60s"
                 )));
             }
 
-            let embed_v1 = format!("http://127.0.0.1:{}/v1", opts.embedder_port);
+            let embed_v1 = format!("http://127.0.0.1:{chosen_port}/v1");
             let patch = SettingsPatch {
                 embed_url: Some(embed_v1),
                 embed_model: Some("auto".to_string()),
@@ -2303,9 +3520,8 @@ impl EmbedderManager {
 
         let custom_note = external_listener_reused.then(|| {
             format!(
-                "{} ready (embedder.json updated; existing listener on 127.0.0.1:{} kept active).",
-                preset.info().label,
-                opts.embedder_port
+                "{} ready (embedder.json updated; existing listener on 127.0.0.1:{chosen_port} kept active).",
+                preset.info().label
             )
         });
         Ok(custom_note)
@@ -2379,7 +3595,11 @@ impl EmbedderManager {
             binary = %llama_bin.display(),
             "spawned managed local llama-server embedder"
         );
-        *self.managed_child.lock().await = Some(ManagedChildEntry { run_id, child });
+        *self.managed_child.lock().await = Some(ManagedChildEntry {
+            run_id,
+            port: descriptor.port,
+            child,
+        });
         Ok(())
     }
 
@@ -2524,6 +3744,17 @@ impl EmbedderManager {
 enum InstallFailure {
     Canceled,
     Error(String),
+}
+
+async fn pick_free_local_embedder_port(range: std::ops::RangeInclusive<u16>) -> Option<u16> {
+    for port in range {
+        if !is_local_port_listening(port).await
+            && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+        {
+            return Some(port);
+        }
+    }
+    None
 }
 
 async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
@@ -2855,6 +4086,304 @@ mod tests {
 
         let parsed = parse_embedder_json(&serialized).expect("tray-compatible parser");
         assert_eq!(parsed, desc);
+    }
+
+    #[test]
+    fn running_model_signatures_map_to_matching_presets() {
+        let harrier = crate::embed::embed_space_signature("microsoft/harrier-oss-v1-0.6b");
+        assert_eq!(
+            match_preset_for_signature(Some(&harrier), "http://127.0.0.1:8082/v1"),
+            Some("harrier-q4")
+        );
+        let gguf = crate::embed::embed_space_signature("harrier-oss-v1-0.6B-Q4_K_M.gguf");
+        assert_eq!(
+            match_preset_for_signature(Some(&gguf), "http://127.0.0.1:8082/v1"),
+            Some("harrier-q4")
+        );
+        let qwen = crate::embed::embed_space_signature("qwen3-embedding:0.6b");
+        assert_eq!(
+            match_preset_for_signature(Some(&qwen), "http://127.0.0.1:11434/v1"),
+            Some("ollama-qwen3")
+        );
+        assert_eq!(
+            match_preset_for_signature(Some(&qwen), "http://127.0.0.1:8082/v1"),
+            Some("qwen3-q8")
+        );
+        let bge = crate::embed::embed_space_signature("BAAI/bge-m3");
+        assert_eq!(
+            match_preset_for_signature(Some(&bge), "http://127.0.0.1:8084/v1"),
+            Some("bge-m3-q8")
+        );
+        assert_eq!(match_preset_for_signature(Some("auto"), ""), None);
+        assert_eq!(match_preset_for_signature(None, ""), None);
+        assert_eq!(
+            match_preset_for_signature(Some("nomic-embed-text"), ""),
+            None
+        );
+        for p in [
+            EmbedderPreset::HarrierQ4,
+            EmbedderPreset::Qwen3Q8,
+            EmbedderPreset::BgeM3Q8,
+        ] {
+            assert_eq!(
+                match_preset_for_signature(Some(p.expected_space_signature()), ""),
+                Some(p.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn adopt_endpoint_only_accepts_loopback_http_urls() {
+        assert_eq!(
+            is_strict_loopback_http_embed_url("http://127.0.0.1:8082").as_deref(),
+            Some("http://127.0.0.1:8082/v1")
+        );
+        assert_eq!(
+            is_strict_loopback_http_embed_url("http://localhost:8082/v1/").as_deref(),
+            Some("http://localhost:8082/v1")
+        );
+        for bad in [
+            "https://127.0.0.1:8082/v1",
+            "http://10.0.0.5:8082/v1",
+            "http://evil.example:8082/v1",
+            "http://127.0.0.1/v1",
+            "http://host.docker.internal:8082/v1",
+            "file:///etc/passwd",
+            "",
+        ] {
+            assert!(
+                is_strict_loopback_http_embed_url(bad).is_none(),
+                "must reject {bad:?} on native host"
+            );
+        }
+
+        // Inside Docker/Podman, `host.docker.internal:<port>` and `host.containers.internal:<port>`
+        // over HTTP are also allowed, while arbitrary LAN/public/HTTPS/userinfo/query/path URLs
+        // remain strictly blocked.
+        assert_eq!(
+            is_allowed_local_adopt_url("http://[::1]:8082", false).as_deref(),
+            Some("http://[::1]:8082/v1")
+        );
+        assert_eq!(
+            is_allowed_local_adopt_url("http://host.docker.internal:8082", true).as_deref(),
+            Some("http://host.docker.internal:8082/v1")
+        );
+        assert_eq!(
+            is_allowed_local_adopt_url("http://host.docker.internal:8082/v1/", true).as_deref(),
+            Some("http://host.docker.internal:8082/v1")
+        );
+        assert_eq!(
+            is_allowed_local_adopt_url("http://host.containers.internal:8082", true).as_deref(),
+            Some("http://host.containers.internal:8082/v1")
+        );
+        assert!(
+            is_allowed_local_adopt_url("http://host.containers.internal:8082/v1", false).is_none()
+        );
+        for bad_docker in [
+            "https://host.docker.internal:8082/v1",
+            "http://host.docker.internal/v1",
+            "http://user:pass@127.0.0.1:8082/v1",
+            "http://127.0.0.1:8082/v1?foo=bar",
+            "http://127.0.0.1:8082/v1#frag",
+            "http://127.0.0.1:8082/admin",
+            "http://10.0.0.5:8082/v1",
+            "http://evil.example:8082/v1",
+        ] {
+            assert!(
+                is_allowed_local_adopt_url(bad_docker, true).is_none(),
+                "must reject {bad_docker:?} inside Docker"
+            );
+        }
+
+        assert_eq!(
+            is_docker_bundled_embedder_host("http://embedder:8082").as_deref(),
+            Some("embedder")
+        );
+        assert_eq!(
+            is_docker_bundled_embedder_host("http://embedder-tei:80").as_deref(),
+            Some("embedder-tei")
+        );
+        assert_eq!(
+            is_docker_bundled_embedder_host("http://host.docker.internal:8082"),
+            None
+        );
+
+        assert!(is_sfoltire_gateway_health(&json!({
+            "ok": true,
+            "db_ok": true,
+            "embedding": { "ok": true },
+            "active_flags": {}
+        })));
+        assert!(!is_sfoltire_gateway_health(&json!({
+            "status": "ok",
+            "model": "microsoft/harrier-oss-v1-0.6b"
+        })));
+    }
+
+    #[tokio::test]
+    async fn probes_detect_dedicated_embedder_reject_sibling_sfoltire_and_cleanup_embedder_json() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let http = reqwest::Client::new();
+
+        // 1. Dedicated Harrier embedder probe returns normalized signature + matching preset.
+        let emb_srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/health"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "ok": true,
+                "model": "microsoft/harrier-oss-v1-0.6b",
+                "dimensions": 1024
+            })))
+            .mount(&emb_srv)
+            .await;
+        let det = EmbedderManager::probe_dedicated_embedder_at(
+            &http,
+            "127.0.0.1",
+            emb_srv.address().port(),
+        )
+        .await
+        .expect("dedicated embedder must be detected");
+        assert_eq!(det.model_id, "microsoft/harrier-oss-v1-0.6b");
+        assert_eq!(det.dim, 1024);
+        assert_eq!(det.matching_preset, Some("harrier-q4"));
+
+        // 2. Local OpenAI LLM probe extracts chat model + context length and skips embed models.
+        let llm_srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [
+                    { "id": "microsoft/harrier-oss-v1-0.6b", "dimensions": 1024 },
+                    { "id": "Qwen4-35B-A3B", "max_model_len": 131072 }
+                ]
+            })))
+            .mount(&llm_srv)
+            .await;
+        let llm = EmbedderManager::probe_local_openai_llm_at(
+            &http,
+            "127.0.0.1",
+            llm_srv.address().port(),
+            "llama.cpp / TabbyAPI",
+        )
+        .await
+        .expect("local LLM must be detected");
+        assert_eq!(llm.model_id, "Qwen4-35B-A3B");
+        assert_eq!(llm.max_ctx, Some(131_072));
+        assert_eq!(llm.model_count, 1);
+
+        // 3. Sibling sfoltire gateway (exposes `/health` with `active_flags`/`db_ok`/`embedding`)
+        //    must NEVER be suggested as a local upstream LLM.
+        let sibling_gw = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/health"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "ok": true,
+                "db_ok": true,
+                "embedding": { "ok": true },
+                "active_flags": { "refold_stride": 3 }
+            })))
+            .mount(&sibling_gw)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{ "id": "Qwen4-35B-A3B" }]
+            })))
+            .mount(&sibling_gw)
+            .await;
+        let sibling = EmbedderManager::probe_local_openai_llm_at(
+            &http,
+            "127.0.0.1",
+            sibling_gw.address().port(),
+            "llama.cpp",
+        )
+        .await;
+        assert!(
+            sibling.is_none(),
+            "sibling sfoltire gateway must be filtered out of local LLM discovery"
+        );
+
+        // 4. Adopting an external embedder removes stale `embedder.json` so tray/reboot never
+        //    respawns a competing managed worker.
+        let scratch =
+            std::env::temp_dir().join(format!("sfoltire-adopt-clean-{}", uuid::Uuid::new_v4()));
+        let exe_dir = scratch.join("exe");
+        let data_dir = scratch.join("data");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let desc = EmbedderJsonDescriptor::new_llama_server(
+            Path::new("/usr/bin/llama-server"),
+            Path::new("/tmp/model.gguf"),
+            8082,
+            "last",
+        );
+        write_embedder_json_atomic(&exe_dir, &data_dir, &desc).unwrap();
+        assert!(exe_dir.join("embedder.json").exists());
+
+        let mgr = EmbedderManager::new(EmbedderManagerOptions {
+            exe_dir: exe_dir.clone(),
+            data_dir: data_dir.clone(),
+            ..EmbedderManagerOptions::default()
+        });
+        mgr.stop_managed_embedder_if_external("http://127.0.0.1:11434/v1")
+            .await;
+        assert!(
+            !exe_dir.join("embedder.json").exists(),
+            "adopting external embedder must clean stale embedder.json"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn local_llm_and_embedder_classifiers_and_ctx_extractor_handle_major_runtimes() {
+        // Embedding models stay out of LLM suggestions and inside embedder discovery.
+        for emb in [
+            "microsoft/harrier-oss-v1-0.6b",
+            "nomic-embed-text:latest",
+            "all-minilm:l6-v2",
+            "qwen3-embedding:0.6b",
+            "BAAI/bge-m3",
+        ] {
+            assert!(
+                is_likely_embedding_model_name(emb),
+                "must classify {emb:?} as embedding model"
+            );
+        }
+        for llm in [
+            "Qwen4-35B-A3B",
+            "llama3.3:70b",
+            "deepseek-r1:14b",
+            "mistral-small-24b",
+        ] {
+            assert!(
+                !is_likely_embedding_model_name(llm),
+                "must NOT classify chat LLM {llm:?} as embedding model"
+            );
+        }
+
+        // Context-window extraction across TabbyAPI, vLLM, LM Studio, and llama.cpp schemas.
+        assert_eq!(
+            extract_max_ctx_from_model_json(&json!({ "parameters": { "max_seq_len": 131072 } })),
+            Some(131_072)
+        );
+        assert_eq!(
+            extract_max_ctx_from_model_json(&json!({ "max_model_len": 65536 })),
+            Some(65_536)
+        );
+        assert_eq!(
+            extract_max_ctx_from_model_json(&json!({ "context_length": 32768 })),
+            Some(32_768)
+        );
+        assert_eq!(
+            extract_max_ctx_from_model_json(&json!({ "meta": { "n_ctx_train": 131072 } })),
+            Some(131_072)
+        );
+        assert_eq!(
+            extract_max_ctx_from_model_json(&json!({ "max_model_len": 0 })),
+            None
+        );
     }
 
     #[test]

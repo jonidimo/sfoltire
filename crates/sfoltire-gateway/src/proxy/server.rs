@@ -359,6 +359,7 @@ pub fn router(gateway: Gateway) -> Router {
         .route("/v1/db/reset", post(reset_db))
         .route("/v1/activity", get(activity_get))
         .route("/v1/runtime", get(runtime_info))
+        .route("/v1/local-services", get(local_services_get))
         .route(
             "/v1/settings",
             get(settings_get).post(settings_post).put(settings_post),
@@ -368,6 +369,7 @@ pub fn router(gateway: Gateway) -> Router {
         .route("/v1/upstreams/{alias}", delete(upstreams_delete))
         .route("/v1/embedder/status", get(embedder_status))
         .route("/v1/embedder/install", post(embedder_install))
+        .route("/v1/embedder/adopt", post(embedder_adopt))
         .route("/v1/embedder/cancel", post(embedder_cancel))
         .route("/v1/sessions", get(list_sessions).post(create_session))
         .route("/v1/sessions/clear", post(clear_sessions))
@@ -1447,10 +1449,7 @@ async fn runtime_info(State(gw): State<Gateway>) -> Response {
     let cwd = std::env::current_dir()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let in_docker = std::path::Path::new("/.dockerenv").exists()
-        || std::env::var("SFOLTIRE_IN_DOCKER")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+    let in_docker = gw.embedder_manager.is_in_docker();
     let env_container = std::env::var("SFOLTIRE_CONTAINER_NAME").ok();
     let env_hostname = std::env::var("HOSTNAME").ok();
     let container_name =
@@ -1510,6 +1509,28 @@ async fn embedder_status(State(gw): State<Gateway>) -> Response {
     Json(gw.embedder_manager.status_json(&gw).await).into_response()
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct LocalServicesQuery {
+    #[serde(default)]
+    refresh: Option<String>,
+}
+
+async fn local_services_get(
+    State(gw): State<Gateway>,
+    Query(q): Query<LocalServicesQuery>,
+) -> Response {
+    let force_refresh = q
+        .refresh
+        .as_deref()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    Json(
+        gw.embedder_manager
+            .local_services_json(&gw, force_refresh)
+            .await,
+    )
+    .into_response()
+}
+
 async fn embedder_install(
     State(gw): State<Gateway>,
     headers: HeaderMap,
@@ -1522,6 +1543,20 @@ async fn embedder_install(
         .start_install(&gw, &headers, peer_addr, body)
         .await?;
     Ok((StatusCode::ACCEPTED, Json(out)).into_response())
+}
+
+async fn embedder_adopt(
+    State(gw): State<Gateway>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
+    Json(body): Json<crate::embedder_manager::AdoptEmbedderRequest>,
+) -> Result<Response, GatewayError> {
+    let peer_addr = peer.map(|Extension(ConnectInfo(addr))| addr);
+    let out = gw
+        .embedder_manager
+        .adopt_local_embedder(&gw, &headers, peer_addr, body)
+        .await?;
+    Ok(Json(out).into_response())
 }
 
 async fn embedder_cancel(

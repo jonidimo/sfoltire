@@ -16503,3 +16503,136 @@ async fn embedder_installer_ollama_qwen3_streams_pull_switches_settings_and_back
 
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn embedder_installer_adopt_cleans_embedder_json_and_exposes_local_services(pool: PgPool) {
+    use sfoltire_gateway::embedder_manager::{
+        write_embedder_json_atomic, EmbedderJsonDescriptor, EmbedderManagerOptions,
+    };
+
+    let scratch = std::env::temp_dir().join(format!("sfoltire-adopt-e2e-{}", uuid::Uuid::new_v4()));
+    let exe_dir = scratch.join("exe");
+    let data_dir = scratch.join("data");
+    std::fs::create_dir_all(&exe_dir).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    // Seed a stale `embedder.json` to verify adopting an external embedder cleans it up.
+    let stale_desc = EmbedderJsonDescriptor::new_llama_server(
+        std::path::Path::new("/usr/bin/llama-server"),
+        std::path::Path::new("/tmp/harrier.gguf"),
+        8082,
+        "last",
+    );
+    write_embedder_json_atomic(&exe_dir, &data_dir, &stale_desc).unwrap();
+    assert!(exe_dir.join("embedder.json").exists());
+
+    // Mock healthy loopback Harrier embedder.
+    let emb_mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "model": "microsoft/harrier-oss-v1-0.6b",
+            "dimensions": 1024
+        })))
+        .mount(&emb_mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{ "id": "microsoft/harrier-oss-v1-0.6b", "dimensions": 1024 }]
+        })))
+        .mount(&emb_mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{ "index": 0, "embedding": vec![0.03125f32; 1024] }]
+        })))
+        .mount(&emb_mock)
+        .await;
+
+    let cfg = Config {
+        project: "test".to_string(),
+        embed_enabled: false,
+        embed_url: "http://127.0.0.1:1/v1".to_string(),
+        upstream_max_ctx: Some(0),
+        ..Config::default()
+    };
+    let gw = Gateway::for_tests(cfg, pool.clone());
+    gw.embedder_manager
+        .configure_for_tests(EmbedderManagerOptions {
+            exe_dir: exe_dir.clone(),
+            data_dir: data_dir.clone(),
+            embedder_port: emb_mock.address().port(),
+            in_docker_override: Some(false),
+            ..EmbedderManagerOptions::default()
+        });
+    let base = spawn_router(gw.clone()).await;
+    let client = reqwest::Client::new();
+
+    // 1. Reject non-loopback / userinfo / arbitrary-path URLs on /v1/embedder/adopt.
+    for bad in [
+        "http://10.0.0.5:8082/v1",
+        "http://user@127.0.0.1:8082/v1",
+        "http://127.0.0.1:8082/admin",
+    ] {
+        let resp = client
+            .post(format!("{base}/v1/embedder/adopt"))
+            .json(&serde_json::json!({ "url": bad }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    }
+
+    // 2. Adopt the running loopback Harrier embedder.
+    let adopted: serde_json::Value = client
+        .post(format!("{base}/v1/embedder/adopt"))
+        .json(&serde_json::json!({ "url": emb_mock.uri() }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(adopted["adopted"], true);
+    assert_eq!(adopted["embed_url"], format!("{}/v1", emb_mock.uri()));
+    assert!(!exe_dir.join("embedder.json").exists());
+
+    // 3. `/v1/embedder/status` reports ready + matching preset, and `/v1/local-services` marks active.
+    let st: serde_json::Value = client
+        .get(format!("{base}/v1/embedder/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st["state"], "ready");
+    assert_eq!(st["embedder_ok"], true);
+    assert_eq!(st["active_matching_preset"], "harrier-q4");
+
+    let services: serde_json::Value = client
+        .get(format!("{base}/v1/local-services?refresh=1"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        services["active_embed_url"],
+        format!("{}/v1", emb_mock.uri())
+    );
+    assert!(
+        services["embedders"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|e| e["is_active"] == true)),
+        "expected adopted embedder marked is_active in /v1/local-services: {services}"
+    );
+
+    let _ = std::fs::remove_dir_all(&scratch);
+}

@@ -559,6 +559,9 @@ pub async fn persist_and_apply(gw: &Gateway, patch: SettingsPatch) -> Result<Con
 
     store::save_gateway_setting(&gw.pool, "runtime", &Value::Object(merged)).await?;
     gw.apply_config(next_cfg.clone())?;
+    gw.embedder_manager
+        .reconcile_managed_child_for_config(&next_cfg)
+        .await;
     let _ = gw.reconcile_embed_space().await;
     Ok(next_cfg)
 }

@@ -351,6 +351,21 @@ async fn run(cli: Cli) -> Result<i32, GatewayError> {
                     .parse()
                     .map_err(|e| GatewayError::Config(format!("--bind {bind:?}: {e}")))?;
             }
+            // Bind the listening socket FIRST (before migrations, DB writes, embedder
+            // spawn, watchers, or GC) so launching a duplicate instance on the same port
+            // fails immediately with zero side effects.
+            let listener = tokio::net::TcpListener::bind(cfg.bind)
+                .await
+                .map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::AddrInUse {
+                        GatewayError::Config(format!(
+                            "bind {}: address already in use (another sfoltire instance may already be running on this port; pass --bind 127.0.0.1:<port> for an isolated instance)",
+                            cfg.bind
+                        ))
+                    } else {
+                        GatewayError::Config(format!("bind {}: {e}", cfg.bind))
+                    }
+                })?;
             if !no_migrate {
                 let pool = store::connect(&cfg.database_url, 2).await?;
                 store::migrate(&pool).await?;
@@ -359,6 +374,10 @@ async fn run(cli: Cli) -> Result<i32, GatewayError> {
             gateway
                 .embedder_manager
                 .resume_saved_embedder_if_needed(&gateway.config())
+                .await;
+            let _ = gateway
+                .embedder_manager
+                .auto_adopt_local_embedder_if_offline(&gateway)
                 .await;
             if let Err(e) = gateway.reconcile_embed_space().await {
                 tracing::warn!(error = %e, "initial embed space reconciliation skipped");
@@ -407,9 +426,6 @@ async fn run(cli: Cli) -> Result<i32, GatewayError> {
                 );
             }
             let app = proxy::router(gateway.clone());
-            let listener = tokio::net::TcpListener::bind(cfg.bind)
-                .await
-                .map_err(|e| GatewayError::Config(format!("bind {}: {e}", cfg.bind)))?;
             tracing::info!(
                 addr = %cfg.bind,
                 upstream = %cfg.upstream_url,

@@ -866,6 +866,7 @@ impl Gateway {
         let gw = self.clone();
         tokio::spawn(async move {
             let mut was_ready = gw.embed_telemetry(false).await.ok;
+            let mut offline_ticks: u32 = 0;
             loop {
                 let interval = if was_ready {
                     Duration::from_secs(25)
@@ -875,9 +876,27 @@ impl Gateway {
                 tokio::time::sleep(interval).await;
                 if gw.embed_client().is_none() {
                     was_ready = false;
+                    offline_ticks = 0;
                     continue;
                 }
-                let ok_now = gw.embed_telemetry(true).await.ok;
+                let mut ok_now = gw.embed_telemetry(true).await.ok;
+                if !ok_now {
+                    offline_ticks = offline_ticks.saturating_add(1);
+                    // Hot auto-adoption: if an external local/host embedder starts AFTER
+                    // `sfoltire serve`, periodically check for an unambiguous single local
+                    // candidate (~every 12s while offline) and adopt it automatically.
+                    if offline_ticks % 3 == 0
+                        && !gw.embedder_manager.is_install_in_flight()
+                        && gw
+                            .embedder_manager
+                            .auto_adopt_local_embedder_if_offline(&gw)
+                            .await
+                    {
+                        ok_now = gw.embed_telemetry(true).await.ok;
+                    }
+                } else {
+                    offline_ticks = 0;
+                }
                 if ok_now && !was_ready {
                     tracing::info!(
                         embed_url = %gw.config().embed_url,
@@ -886,6 +905,7 @@ impl Gateway {
                     match gw.reconcile_embed_space().await {
                         Ok(_) => {
                             was_ready = true;
+                            offline_ticks = 0;
                         }
                         Err(err) => {
                             tracing::warn!(

@@ -243,6 +243,18 @@ const I18N = {
     embed_inst_btn_change: "Cambiar / Instalar otro",
     embed_inst_btn_collapse: "Contraer",
     embed_inst_active_row: "Embedder activo: {{model}} (1024d)",
+    embed_inst_in_use: "✓ En uso",
+    embed_inst_btn_already_active: "✓ Ya activo en este equipo",
+    embed_inst_detected_row: "Detectado en tu PC: {{model}} ({{url}})",
+    embed_inst_btn_adopt: "Conectar ahora (0 MB)",
+    embed_inst_adopted_toast: "Embedder local detectado conectado sin descargas adicionales.",
+    embed_inst_confirm_space_switch: "Cambiar el embedder activo de {{from}} a {{to}} invalidará los vectores del espacio anterior y lanzará un re-embedding 1024d automático en segundo plano. ¿Continuar?",
+    embed_inst_docker_host_hint: "Tip Docker/Podman: para autodetectar un embedder que ya corre en tu PC, asegurate de que escuche en 0.0.0.0 (no solo 127.0.0.1) o usá --network host.",
+    local_llms_detected: "LLMs locales detectados en este equipo",
+    local_llms_btn_use: "Usar",
+    local_llms_rescan: "Re-escanear",
+    local_llms_models_count: "+{{n}} más",
+    local_llms_applied_toast: "Upstream actualizado a {{url}}.",
     embed_inst_btn_cancel: "Cancelar",
     embed_inst_btn_show: "Mostrar instalador de Embedder 1024d",
     embed_inst_dismiss: "Ocultar",
@@ -498,6 +510,18 @@ const I18N = {
     embed_inst_btn_change: "Change / Install another",
     embed_inst_btn_collapse: "Collapse",
     embed_inst_active_row: "Active embedder: {{model}} (1024d)",
+    embed_inst_in_use: "✓ Active",
+    embed_inst_btn_already_active: "✓ Already active on this PC",
+    embed_inst_detected_row: "Detected on your PC: {{model}} ({{url}})",
+    embed_inst_btn_adopt: "Connect now (0 MB)",
+    embed_inst_adopted_toast: "Connected detected local embedder with zero extra downloads.",
+    embed_inst_confirm_space_switch: "Switching the active embedder from {{from}} to {{to}} will invalidate previous-space vectors and trigger an automatic background 1024d re-embed. Continue?",
+    embed_inst_docker_host_hint: "Docker/Podman tip: to auto-detect an embedder already running on your host PC, bind it to 0.0.0.0 (not 127.0.0.1 only) or run with --network host.",
+    local_llms_detected: "Local LLMs detected on this machine",
+    local_llms_btn_use: "Use",
+    local_llms_rescan: "Rescan",
+    local_llms_models_count: "+{{n}} more",
+    local_llms_applied_toast: "Upstream switched to {{url}}.",
     embed_inst_btn_cancel: "Cancel",
     embed_inst_btn_show: "Show 1024d Embedder Installer",
     embed_inst_dismiss: "Dismiss",
@@ -752,6 +776,18 @@ const I18N = {
     embed_inst_btn_change: "Alterar / Instalar outro",
     embed_inst_btn_collapse: "Recolher",
     embed_inst_active_row: "Embedder ativo: {{model}} (1024d)",
+    embed_inst_in_use: "✓ Em uso",
+    embed_inst_btn_already_active: "✓ Já ativo neste PC",
+    embed_inst_detected_row: "Detectado no seu PC: {{model}} ({{url}})",
+    embed_inst_btn_adopt: "Conectar agora (0 MB)",
+    embed_inst_adopted_toast: "Embedder local detectado conectado sem downloads extras.",
+    embed_inst_confirm_space_switch: "Trocar o embedder ativo de {{from}} para {{to}} invalidará os vetores do espaço anterior e iniciará um re-embedding 1024d automático em segundo plano. Continuar?",
+    embed_inst_docker_host_hint: "Dica Docker/Podman: para autodetectar um embedder já rodando no host, faça-o escutar em 0.0.0.0 (não apenas 127.0.0.1) ou use --network host.",
+    local_llms_detected: "LLMs locais detectados neste equipamento",
+    local_llms_btn_use: "Usar",
+    local_llms_rescan: "Reescanear",
+    local_llms_models_count: "+{{n}} mais",
+    local_llms_applied_toast: "Upstream atualizado para {{url}}.",
     embed_inst_btn_cancel: "Cancelar",
     embed_inst_btn_show: "Mostrar instalador de Embedder 1024d",
     embed_inst_dismiss: "Ocultar",
@@ -1007,6 +1043,18 @@ const I18N = {
     embed_inst_btn_change: "切换 / 安装其他",
     embed_inst_btn_collapse: "收起",
     embed_inst_active_row: "当前活跃向量服务：{{model}} (1024d)",
+    embed_inst_in_use: "✓ 运行中",
+    embed_inst_btn_already_active: "✓ 当前已在本机启用",
+    embed_inst_detected_row: "检测到本机运行中服务：{{model}} ({{url}})",
+    embed_inst_btn_adopt: "立即接入 (0 MB)",
+    embed_inst_adopted_toast: "已自动接入本机向量服务，无需重复下载。",
+    embed_inst_confirm_space_switch: "将当前向量服务从 {{from}} 切换为 {{to}} 会使旧向量空间失效，并在后台自动重新生成 1024d 向量。是否继续？",
+    embed_inst_docker_host_hint: "Docker/Podman 提示：若要自动发现宿主机上已运行的向量服务，请让其监听 0.0.0.0（而非仅 127.0.0.1），或使用 --network host。",
+    local_llms_detected: "检测到本机运行中的 LLM 服务",
+    local_llms_btn_use: "使用",
+    local_llms_rescan: "重新扫描",
+    local_llms_models_count: "等 {{n}} 个模型",
+    local_llms_applied_toast: "已切换上游地址至 {{url}}。",
     embed_inst_btn_cancel: "取消",
     embed_inst_btn_show: "显示 1024d 向量安装器",
     embed_inst_dismiss: "隐藏",
@@ -1066,6 +1114,9 @@ const state = {
   cmpSessionsB: [],
   failures: 0,
   embedderStatus: null,
+  localServices: null,
+  localServicesAt: 0,
+  localServicesLoading: false,
   selectedEmbedPreset: localStorage.getItem("sfoltire.embedPreset") || "harrier-q4",
   systemEmbedBannerDismissed: sessionStorage.getItem("sfoltire.hideSysEmbedBanner") === "1",
 };
@@ -2962,11 +3013,20 @@ function renderMessages(preserveScroll) {
   }
   const deduped = dedupMessages(state.messages || []);
   const filtered = deduped.filter(messageMatchesFilter);
+  const selectedMeta = (state.sessions || []).find((s) => s.id === state.selectedSession);
+  const rawLoaded = (state.messages || []).length;
+  const totalInDb = Number(selectedMeta?.message_count || 0);
+  const truncatedByLimit = totalInDb > rawLoaded && rawLoaded >= 500;
   if (countNode) {
-    countNode.textContent =
-      filtered.length === deduped.length
-        ? `(${deduped.length})`
-        : `(${filtered.length} / ${deduped.length})`;
+    if (filtered.length !== deduped.length) {
+      countNode.textContent = truncatedByLimit
+        ? `(${num(filtered.length)} / ${num(deduped.length)} · ${num(totalInDb)})`
+        : `(${num(filtered.length)} / ${num(deduped.length)})`;
+    } else if (truncatedByLimit) {
+      countNode.textContent = `(${num(deduped.length)} / ${num(totalInDb)})`;
+    } else {
+      countNode.textContent = `(${num(deduped.length)})`;
+    }
   }
   host.replaceChildren();
   if (!deduped.length) {
@@ -5035,24 +5095,24 @@ function createEmbedderInstallerWidget(opts = {}) {
     }
 
     const freeGb = st.free_disk_mb != null ? (Number(st.free_disk_mb) / 1024).toFixed(1) : null;
-    const hasHealthyEmbedder = Boolean(
-      (st.embedder_ok && st.embed_enabled !== false) || st.state === "ready"
-    );
+    const hasHealthyEmbedder = Boolean(st.embedder_ok && st.embed_enabled !== false);
     const activeModelLabel =
-      st.model_id ||
+      st.active_model_id ||
       state.health?.embedding?.resolved_model ||
       state.health?.embedding?.model ||
+      st.model_id ||
       "1024d";
+    const activeMatchingPreset = hasHealthyEmbedder ? st.active_matching_preset || null : null;
     const shouldCollapseHealthy =
       hasHealthyEmbedder &&
       !active &&
       st.state !== "error" &&
-      st.state !== "canceled" &&
       !expandedWhileHealthy;
 
     if (shouldCollapseHealthy) {
       const statusText =
         t("embed_inst_active_row").replace("{{model}}", activeModelLabel) +
+        (st.embed_url ? ` · ${st.embed_url}` : "") +
         (freeGb ? " · " + t("embed_inst_disk_badge").replace("{{gb}}", freeGb) : "");
       root.replaceChildren(
         h(
@@ -5075,6 +5135,17 @@ function createEmbedderInstallerWidget(opts = {}) {
               class: "sm",
               onclick: () => {
                 expandedWhileHealthy = true;
+                if (activeMatchingPreset && state.selectedEmbedPreset === activeMatchingPreset) {
+                  const catalog = Array.isArray(st.allowlisted_models) ? st.allowlisted_models : [];
+                  const nextChoice = catalog.find(
+                    (m) =>
+                      m.preset !== activeMatchingPreset &&
+                      !(m.requires_ollama && !st.ollama_detected)
+                  );
+                  if (nextChoice) {
+                    state.selectedEmbedPreset = nextChoice.preset;
+                  }
+                }
                 renderCard(state.embedderStatus || st);
               },
             },
@@ -5085,12 +5156,14 @@ function createEmbedderInstallerWidget(opts = {}) {
       return;
     }
 
-    const stateKey = "embed_inst_state_" + String(st.state || "idle");
-    const stateLabel = I18N.es[stateKey] ? t(stateKey) : String(st.state || "idle").toUpperCase();
+    const effectiveDisplayState =
+      hasHealthyEmbedder && !active && st.state !== "error" ? "ready" : String(st.state || "idle");
+    const stateKey = "embed_inst_state_" + effectiveDisplayState;
+    const stateLabel = I18N.es[stateKey] ? t(stateKey) : effectiveDisplayState.toUpperCase();
     const stateTone =
-      st.state === "ready"
+      effectiveDisplayState === "ready"
         ? "assistant"
-        : st.state === "error"
+        : effectiveDisplayState === "error"
           ? "tool"
           : active
             ? "user"
@@ -5135,12 +5208,83 @@ function createEmbedderInstallerWidget(opts = {}) {
     );
     const headControls = h("div", { class: "row" }, collapseBtn, dismissBtn);
 
+    const detectedLocal = Array.isArray(st.detected_local_embedders)
+      ? st.detected_local_embedders.filter((d) => !d.is_active)
+      : [];
+    const detectedNodes = detectedLocal.map((det) => {
+      const adoptBtn = h(
+        "button",
+        {
+          type: "button",
+          class: "sm primary",
+          disabled: active,
+          onclick: async () => {
+            if (
+              hasHealthyEmbedder &&
+              st.active_space_signature &&
+              det.space_signature &&
+              st.active_space_signature !== det.space_signature
+            ) {
+              const ok = window.confirm(
+                t("embed_inst_confirm_space_switch")
+                  .replace("{{from}}", st.active_space_signature)
+                  .replace("{{to}}", det.space_signature)
+              );
+              if (!ok) return;
+            }
+            adoptBtn.disabled = true;
+            try {
+              const res = await api("/v1/embedder/adopt", {
+                method: "POST",
+                body: JSON.stringify({
+                  url: det.url,
+                  model: det.recommended_model || "auto",
+                }),
+              });
+              if (opts.inEmbedUrl && res.embed_url) opts.inEmbedUrl.value = res.embed_url;
+              if (opts.inEmbedEn) opts.inEmbedEn.checked = true;
+              if (opts.inEmbedModel) opts.inEmbedModel.value = det.recommended_model || "auto";
+              expandedWhileHealthy = false;
+              toast(t("embed_inst_adopted_toast"));
+              const fresh = await api("/v1/embedder/status");
+              state.embedderStatus = fresh;
+              notifyEmbedderListeners();
+              refreshStatus().catch(() => {});
+              if ($("#tab-system")?.classList.contains("active")) refreshSystem().catch(() => {});
+            } catch (err) {
+              adoptBtn.disabled = false;
+              report(err);
+            }
+          },
+        },
+        t("embed_inst_btn_adopt")
+      );
+      return h(
+        "div",
+        { class: "embed-detected-banner" },
+        h(
+          "div",
+          { class: "embed-compact-status" },
+          h("span", { class: "embed-live-dot", "aria-hidden": "true" }, "●"),
+          det.runtime ? badge(det.runtime, "user") : null,
+          h(
+            "span",
+            {},
+            t("embed_inst_detected_row")
+              .replace("{{model}}", det.model_id || "1024d")
+              .replace("{{url}}", det.url || "")
+          )
+        ),
+        adoptBtn
+      );
+    });
+
     if (st.in_docker) {
       const dockerReady = Boolean(st.embedder_ok && st.embed_enabled);
       const statusBadgeText = !st.embed_enabled
         ? t("embed_inst_docker_disabled")
         : dockerReady
-          ? t("embed_inst_docker_ready").replace("{{model}}", st.model_id || "1024d")
+          ? t("embed_inst_docker_ready").replace("{{model}}", activeModelLabel)
           : t("embed_inst_docker_starting");
       const actions = [];
       if (opts.inEmbedUrl) {
@@ -5206,6 +5350,10 @@ function createEmbedderInstallerWidget(opts = {}) {
             { class: "muted" },
             t("embed_inst_docker_note").replace("{{url}}", st.embed_url || "http://embedder:8082")
           ),
+          ...detectedNodes,
+          !dockerReady && st.embed_enabled && detectedNodes.length === 0
+            ? h("div", { class: "hint-box" }, t("embed_inst_docker_host_hint"))
+            : null,
           h("div", { class: "row" }, ...actions)
         )
       );
@@ -5227,11 +5375,15 @@ function createEmbedderInstallerWidget(opts = {}) {
     const presetButtons = models.map((m) => {
       const unavailableOllama = Boolean(m.requires_ollama && !st.ollama_detected);
       const isSelected = state.selectedEmbedPreset === m.preset;
+      const isCurrentlyActive = activeMatchingPreset === m.preset;
       return h(
         "button",
         {
           type: "button",
-          class: "embed-preset-option" + (isSelected ? " selected" : ""),
+          class:
+            "embed-preset-option" +
+            (isSelected ? " selected" : "") +
+            (isCurrentlyActive ? " active-running" : ""),
           disabled: active || unavailableOllama,
           onclick: () => {
             state.selectedEmbedPreset = m.preset;
@@ -5247,7 +5399,10 @@ function createEmbedderInstallerWidget(opts = {}) {
         h(
           "div",
           { class: "embed-preset-badges" },
-          m.recommended ? badge("★ " + t("embed_inst_recommended"), "assistant") : null,
+          isCurrentlyActive ? badge(t("embed_inst_in_use"), "assistant") : null,
+          !isCurrentlyActive && m.recommended
+            ? badge("★ " + t("embed_inst_recommended"), "assistant")
+            : null,
           badge(`~${num(m.approx_size_mb)} MB`, "user"),
           badge(`${m.dim || 1024}d · ${m.pooling}`),
           unavailableOllama ? badge(t("embed_inst_ollama_missing"), "tool") : null
@@ -5261,8 +5416,8 @@ function createEmbedderInstallerWidget(opts = {}) {
     const showProgress =
       active ||
       st.state === "error" ||
-      st.state === "canceled" ||
-      (st.state === "ready" && Boolean(st.preset));
+      (!hasHealthyEmbedder && st.state === "canceled") ||
+      (st.state === "ready" && Boolean(st.preset) && Number(st.bytes_total || 0) > 0);
 
     const progressNode = showProgress
       ? h(
@@ -5284,30 +5439,50 @@ function createEmbedderInstallerWidget(opts = {}) {
         )
       : null;
 
+    const selectedAlreadyRunning =
+      hasHealthyEmbedder && activeMatchingPreset === state.selectedEmbedPreset;
+
     const installBtn = h(
       "button",
       {
         type: "button",
         class: "primary",
-        disabled: active || lowDisk,
+        disabled: active || lowDisk || selectedAlreadyRunning,
         onclick: async () => {
           installBtn.disabled = true;
           try {
-            await api("/v1/embedder/install", {
+            const res = await api("/v1/embedder/install", {
               method: "POST",
               body: JSON.stringify({ preset: state.selectedEmbedPreset }),
             });
+            if (res && res.adopted_existing) {
+              if (opts.inEmbedUrl && res.embed_url) opts.inEmbedUrl.value = res.embed_url;
+              if (opts.inEmbedEn) opts.inEmbedEn.checked = true;
+              expandedWhileHealthy = false;
+              toast(t("embed_inst_adopted_toast"));
+            }
             const fresh = await api("/v1/embedder/status");
             state.embedderStatus = fresh;
             notifyEmbedderListeners();
-            ensureEmbedderPolling();
+            if (!res || !res.adopted_existing) {
+              ensureEmbedderPolling();
+            } else {
+              refreshStatus().catch(() => {});
+              if ($("#tab-system")?.classList.contains("active")) refreshSystem().catch(() => {});
+            }
           } catch (err) {
             installBtn.disabled = false;
             report(err);
           }
         },
       },
-      t(hasHealthyEmbedder ? "embed_inst_btn_switch" : "embed_inst_btn_install")
+      t(
+        selectedAlreadyRunning
+          ? "embed_inst_btn_already_active"
+          : hasHealthyEmbedder
+            ? "embed_inst_btn_switch"
+            : "embed_inst_btn_install"
+      )
     );
 
     const cancelBtn = active
@@ -5351,6 +5526,7 @@ function createEmbedderInstallerWidget(opts = {}) {
           headControls
         ),
         h("p", { class: "muted" }, t("embed_inst_sub")),
+        ...detectedNodes,
         st.low_ram_advisory && ramGb
           ? h("div", { class: "hint-box warn" }, t("embed_inst_low_ram").replace("{{gb}}", ramGb))
           : null,
@@ -5442,6 +5618,94 @@ function renderSystem() {
       emb.cache_entries && emb.cache_hits != null
         ? ` (${num(emb.cache_hits)} hits / ${num(emb.cache_entries)} cached)`
         : "";
+    if (!up.model && !state.localServicesLoading && Date.now() - state.localServicesAt > 15000) {
+      state.localServicesLoading = true;
+      api("/v1/local-services")
+        .then((res) => {
+          state.localServices = res;
+          state.localServicesAt = Date.now();
+          state.localServicesLoading = false;
+          if ($("#tab-system")?.classList.contains("active")) renderSystem();
+        })
+        .catch(() => {
+          state.localServicesAt = Date.now();
+          state.localServicesLoading = false;
+        });
+    }
+    const sysDetectedLlms =
+      !up.model && Array.isArray(state.localServices?.llms) ? state.localServices.llms : [];
+    const sysLlmBanner = sysDetectedLlms.length
+      ? h(
+          "div",
+          { class: "local-llm-strip" },
+          h(
+            "div",
+            { class: "local-llm-head" },
+            h("span", { class: "muted" }, t("local_llms_detected")),
+            h(
+              "button",
+              {
+                type: "button",
+                class: "sm ghost",
+                onclick: () => {
+                  state.localServicesAt = 0;
+                  renderSystem();
+                },
+              },
+              "↻ " + t("local_llms_rescan")
+            )
+          ),
+          ...sysDetectedLlms.map((llm) => {
+            const extraModels =
+              Number(llm.model_count || 1) > 1
+                ? " " +
+                  t("local_llms_models_count").replace("{{n}}", String(Number(llm.model_count) - 1))
+                : "";
+            const ctxNote = llm.max_ctx ? ` · ${num(llm.max_ctx)} tok` : "";
+            return h(
+              "div",
+              { class: "local-llm-row" },
+              h(
+                "div",
+                { class: "embed-compact-status" },
+                h("span", { class: "embed-live-dot", "aria-hidden": "true" }, "●"),
+                badge(llm.runtime || "LLM", "user"),
+                h("span", { class: "mono" }, (llm.model_id || "model") + extraModels + ctxNote),
+                h("span", { class: "muted mono" }, llm.url || "")
+              ),
+              h(
+                "button",
+                {
+                  type: "button",
+                  class: "sm primary",
+                  onclick: async (ev) => {
+                    const btn = ev.currentTarget;
+                    btn.disabled = true;
+                    try {
+                      await api("/v1/settings", {
+                        method: "POST",
+                        body: JSON.stringify({
+                          upstream_url: llm.url,
+                          upstream_max_ctx: 0,
+                        }),
+                      });
+                      toast(t("local_llms_applied_toast").replace("{{url}}", llm.url || ""));
+                      state.localServicesAt = 0;
+                      await refreshStatus();
+                      await refreshSystem();
+                    } catch (err) {
+                      btn.disabled = false;
+                      report(err);
+                    }
+                  },
+                },
+                t("local_llms_btn_use")
+              )
+            );
+          })
+        )
+      : null;
+
     cardsHost.replaceChildren(
       h(
         "article",
@@ -5475,6 +5739,7 @@ function renderSystem() {
           h("h2", {}, "Upstream LLM & PostgreSQL Cross-Process Activity"),
           badge(up.model ? "READY" : "OFFLINE", up.model ? "assistant" : "tool")
         ),
+        sysLlmBanner,
         metaList([
           ["Upstream URL", up.url || "—"],
           ["Loaded Model", up.model || "unreachable"],
@@ -5960,6 +6225,84 @@ async function openSettingsModal() {
     t("btn_test")
   );
 
+  const localLlmBox = h("div", { class: "local-llm-strip", style: "display:none" });
+  const loadLocalLlms = async (forceRefresh = false) => {
+    try {
+      const data = await api("/v1/local-services" + (forceRefresh ? "?refresh=1" : ""));
+      const llms = Array.isArray(data?.llms) ? data.llms : [];
+      if (!llms.length) {
+        localLlmBox.style.display = "none";
+        localLlmBox.replaceChildren();
+        return;
+      }
+      const rescanBtn = h(
+        "button",
+        {
+          type: "button",
+          class: "sm ghost",
+          onclick: () => {
+            rescanBtn.disabled = true;
+            loadLocalLlms(true).finally(() => {
+              rescanBtn.disabled = false;
+            });
+          },
+        },
+        "↻ " + t("local_llms_rescan")
+      );
+      const rows = llms.map((llm) => {
+        const extraModels =
+          Number(llm.model_count || 1) > 1
+            ? " " + t("local_llms_models_count").replace("{{n}}", String(Number(llm.model_count) - 1))
+            : "";
+        const ctxNote = llm.max_ctx ? ` · ${num(llm.max_ctx)} tok` : "";
+        const isCurrent =
+          llm.is_active ||
+          inUpstream.value.trim().replace(/\/+$/, "") === String(llm.url || "").replace(/\/+$/, "");
+        return h(
+          "div",
+          { class: "local-llm-row" },
+          h(
+            "div",
+            { class: "embed-compact-status" },
+            h("span", { class: "embed-live-dot", "aria-hidden": "true" }, "●"),
+            badge(llm.runtime || "LLM", "user"),
+            h("span", { class: "mono" }, (llm.model_id || "model") + extraModels + ctxNote),
+            h("span", { class: "muted mono" }, llm.url || "")
+          ),
+          isCurrent
+            ? badge(t("embed_inst_in_use"), "assistant")
+            : h(
+                "button",
+                {
+                  type: "button",
+                  class: "sm",
+                  onclick: () => {
+                    inUpstream.value = llm.url || "";
+                    inMaxCtx.value = "0";
+                    probe("upstream").catch(report);
+                    loadLocalLlms(false);
+                  },
+                },
+                t("local_llms_btn_use")
+              )
+        );
+      });
+      localLlmBox.style.display = "flex";
+      localLlmBox.replaceChildren(
+        h(
+          "div",
+          { class: "local-llm-head" },
+          h("span", { class: "muted" }, t("local_llms_detected")),
+          rescanBtn
+        ),
+        ...rows
+      );
+    } catch {
+      localLlmBox.style.display = "none";
+    }
+  };
+  loadLocalLlms(false);
+
   const form = h(
     "form",
     {
@@ -6042,7 +6385,8 @@ async function openSettingsModal() {
           { class: "field" },
           h("span", {}, "Upstream OpenAI URL (TabbyAPI / llama.cpp / vLLM / Ollama)"),
           h("div", { class: "input-row" }, inUpstream, testUpstream),
-          upHint
+          upHint,
+          localLlmBox
         ),
         h("label", { class: "field" }, "Max Context Override (0 = auto-detect)", inMaxCtx),
         h(
