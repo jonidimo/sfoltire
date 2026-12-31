@@ -281,17 +281,76 @@ function Wait-Menu {
 }
 
 # --- downloads / verification ----------------------------------------------
-# Downloads show the built-in Invoke-WebRequest progress bar (percent, speed,
-# ETA) on PS 5.1: $ProgressPreference is script-wide and starts as
-# SilentlyContinue, so it is flipped to Continue only while a download runs.
+# Windows PowerShell 5.1 redraws the Invoke-WebRequest progress bar per chunk,
+# which slows a 610 MB GGUF download 10x-30x even on a fast link. Downloads
+# therefore prefer the built-in curl.exe (Windows 10 1803+), whose own
+# progress bar costs nothing. Resolve the real executable: bare `curl` is an
+# Invoke-WebRequest alias in PS 5.1 and must never be used.
+function Get-CurlExePath {
+    $cmd = Get-Command curl.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd -and $cmd.Source) { return [string]$cmd.Source }
+    if ($env:SystemRoot) {
+        $candidate = Join-Path $env:SystemRoot 'System32\curl.exe'
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    }
+    return $null
+}
+
+function Get-CurlDownloadArguments {
+    param([string]$Url, [string]$Out)
+    return @('-fL', '--progress-bar', '--retry', '3', '--retry-delay', '2', '-o', $Out, $Url)
+}
+
+# Runs curl.exe attached to the console (no pipe, no stderr capture) so its
+# progress bar renders live; -o keeps stdout empty, so the only output is the
+# exit code.
+function Invoke-CurlDownload {
+    param([string]$CurlExe, [string[]]$Arguments)
+    & $CurlExe @Arguments
+    return $LASTEXITCODE
+}
+
+# Download $Url to $Out through a temp file that is moved into place only on
+# success (and deleted on any failure), so a partial download never shadows a
+# real file. SHA-256 verification stays with the callers.
 function Get-File {
     param([string]$Url, [string]$Out)
-    $previousProgress = $ProgressPreference
-    $ProgressPreference = 'Continue'
+    $tmpFile = "$Out.part"
+    Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
     try {
-        Invoke-WebRequest -Uri $Url -OutFile $Out -UseBasicParsing
-    } finally {
-        $ProgressPreference = $previousProgress
+        $curlExe = Get-CurlExePath
+        $exitCode = $null
+        if ($curlExe) {
+            try {
+                $exitCode = Invoke-CurlDownload -CurlExe $curlExe -Arguments (Get-CurlDownloadArguments -Url $Url -Out $tmpFile)
+            } catch {
+                # curl.exe present but not launchable (AV block, broken file).
+                Write-Warn "curl.exe could not run ($($_.Exception.Message)); falling back to Invoke-WebRequest"
+                $curlExe = $null
+            }
+        }
+        if ($curlExe) {
+            if ($exitCode -ne 0) {
+                throw "download failed (curl.exe exit $exitCode): $Url"
+            }
+        } else {
+            # No curl.exe (Windows 10 < 1803): hide the PS 5.1 progress bar so
+            # Invoke-WebRequest runs at full network speed.
+            $prev = $ProgressPreference
+            $ProgressPreference = 'SilentlyContinue'
+            try {
+                Invoke-WebRequest -Uri $Url -OutFile $tmpFile -UseBasicParsing
+            } finally {
+                $ProgressPreference = $prev
+            }
+        }
+        if (-not (Test-Path -LiteralPath $tmpFile -PathType Leaf)) {
+            throw "download produced no file: $Url"
+        }
+        Move-Item -LiteralPath $tmpFile -Destination $Out -Force
+    } catch {
+        Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
+        throw
     }
 }
 
@@ -1415,9 +1474,29 @@ function Format-NativeSummary {
         "  binaries:      $InstallDirPath"
         "  postgres data: $PgDataPath (port $Port)"
         "  web ui:        $WebUiUrl"
+        "  embedder:      if skipped, install a 1024d local embedder in 1 click at $WebUiUrl -> Settings"
         '  uninstall:     installer menu [u], the Uninstall sfoltire shortcut, or scripts/uninstall.ps1'
     )
     return ($lines -join "`n")
+}
+
+function Set-DockerEnvPassword {
+    param([string]$EnvPath)
+    if (-not (Test-Path $EnvPath)) { return $false }
+    $curPw = Get-EnvValue -Path $EnvPath -Key 'SFOLTIRE_PG_PASSWORD'
+    if ([string]::IsNullOrWhiteSpace($curPw) -or ($curPw -eq 'CHANGE_ME')) {
+        $newPw = New-PgPassword
+        if (-not (Set-EnvValue -Path $EnvPath -Key 'SFOLTIRE_PG_PASSWORD' -Value $newPw)) {
+            return $false
+        }
+        $curDb = Get-EnvValue -Path $EnvPath -Key 'DATABASE_URL'
+        if ($curDb -and $curDb.Contains('CHANGE_ME')) {
+            $encPw = [System.Uri]::EscapeDataString($newPw)
+            Set-EnvValue -Path $EnvPath -Key 'DATABASE_URL' -Value ($curDb.Replace('CHANGE_ME', $encPw)) | Out-Null
+        }
+        return $true
+    }
+    return $false
 }
 
 # --- stopping a live install before replacing its binaries -----------------
@@ -1689,17 +1768,22 @@ function Install-DockerStack {
         }
     }
 
+    $flowStarted = Get-Date
     New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
     Get-FileWithBackup -Url "$RawBase/docker-compose.yml" -Out (Join-Path $DataDir 'docker-compose.yml')
     New-Item -ItemType Directory -Path (Join-Path $DataDir 'docker') -Force | Out-Null
     Get-FileWithBackup -Url "$RawBase/docker/init.sql" -Out (Join-Path $DataDir 'docker\init.sql')
     Write-Ok "saved $(Join-Path $DataDir 'docker-compose.yml') (+ docker\init.sql)"
     $envFile = Join-Path $DataDir '.env'
-    if (Test-Path $envFile) {
+    $envPreexisting = Test-Path $envFile
+    if ($envPreexisting) {
         Write-Warn "$envFile already exists; keeping it"
     } else {
         Get-File -Url "$RawBase/.env.example" -Out $envFile
         Write-Ok "saved $envFile"
+        if (Set-DockerEnvPassword -EnvPath $envFile) {
+            Write-Ok "generated random SFOLTIRE_PG_PASSWORD in $envFile"
+        }
     }
     $llm = Get-LlmPort
     $suggestion = 'http://host.docker.internal:8080/v1'
@@ -1708,11 +1792,13 @@ function Install-DockerStack {
     }
     Write-Info 'use host.docker.internal for a local LLM, or http://<LAN-IP>:<port>/v1 for a LAN host'
 
+    $chosenUpstream = $suggestion
     $step = 0
     while ($true) {
         if ($step -eq 0) {
             $upstream = Read-Choice -Prompt "SFOLTIRE_UPSTREAM [$suggestion]" -Default $suggestion
             if ($upstream -match '^(b|back)$') { return }
+            $chosenUpstream = $upstream
             if (Set-EnvValue -Path $envFile -Key 'SFOLTIRE_UPSTREAM' -Value $upstream) {
                 Write-Ok "SFOLTIRE_UPSTREAM=$upstream (backup: .env.bak)"
             } else {
@@ -1727,6 +1813,11 @@ function Install-DockerStack {
         break
     }
 
+    if ((Test-Port -Port 8082) -and (-not $envPreexisting) -and (-not (Get-EnvValue -Path $envFile -Key 'SFOLTIRE_EMBED_PORT'))) {
+        Set-EnvValue -Path $envFile -Key 'SFOLTIRE_EMBED_PORT' -Value '8085' | Out-Null
+        Write-Info 'port :8082 is already in use on this host; mapped bundled Docker embedder to :8085 (SFOLTIRE_EMBED_PORT=8085)'
+    }
+
     Write-Info 'pulling images; the first boot downloads ~373 MB of Harrier-0.6B ONNX weights'
     Push-Location $DataDir
     try {
@@ -1739,7 +1830,29 @@ function Install-DockerStack {
     } finally {
         Pop-Location
     }
-    Write-Ok "stack is up: $WebUi"
+    Write-Info 'waiting for the Web UI health check (up to 30s)...'
+    $dockerDbOk = $false
+    $deadline = (Get-Date).AddSeconds(30)
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $health = Invoke-RestMethod -Uri "$WebUi/health" -TimeoutSec 2 -UseBasicParsing
+            if (($health.db_ok -eq $true) -or ($health.db.ok -eq $true)) { $dockerDbOk = $true; break }
+        } catch {
+            # Still starting; keep polling until the deadline.
+        }
+        Start-Sleep -Milliseconds 1000
+    }
+    if ($dockerDbOk) {
+        Write-Ok "stack is healthy (db_ok=true): $WebUi"
+    } else {
+        Write-Warn "stack started on $WebUi but health check did not confirm db_ok within 30s; run 'docker compose logs sfoltire' in $DataDir"
+    }
+    $elapsedSec = [int]((Get-Date) - $flowStarted).TotalSeconds
+    $redirected = $false
+    try { $redirected = [Console]::IsOutputRedirected } catch { $redirected = $false }
+    $unicode = Test-UnicodeBannerSupported -OutputRedirected $redirected
+    Write-Host ''
+    Write-Host (Format-ReadyBox -Mode 'Docker Compose' -WebUiUrl $WebUi -UpstreamUrl $chosenUpstream -ElapsedSeconds $elapsedSec -Unicode $unicode)
     Open-WebUi
 }
 
@@ -1990,6 +2103,19 @@ function ConvertFrom-HfModel {
         return $null
     }
     return [pscustomobject]@{ Repo = $repo; Quant = $quant }
+}
+
+# Auto-flow embedder: mirrors the Web UI's recommended `harrier-q4` preset
+# (Q4_K_M, ~373 MB) instead of Q8_0 (~610 MB). Q8_0 stays selectable in the
+# manual picker (option [4]).
+function Get-AutoEmbedderPreset {
+    return [pscustomobject]@{
+        Label = 'harrier-oss-v1-0.6b'
+        Repo = 'SuperPauly/harrier-oss-v1-0.6b-gguf'
+        Quant = 'Q4_K_M'
+        Pooling = 'last'
+        Url = 'https://huggingface.co/microsoft/harrier-oss-v1-0.6b'
+    }
 }
 
 function Select-EmbeddingModel {
@@ -2355,6 +2481,7 @@ function Invoke-DeElevatedNative {
         } else {
             $content = @(
                 "`$ErrorActionPreference = 'Stop'"
+                "`$ProgressPreference = 'SilentlyContinue'"
                 "`$tmp = Join-Path `$env:TEMP ('sfoltire-install-' + [guid]::NewGuid().ToString('N') + '.ps1')"
                 "Invoke-WebRequest -Uri '$RawBase/scripts/install.ps1' -OutFile `$tmp -UseBasicParsing"
                 'try {'
@@ -2770,11 +2897,12 @@ function Install-NativeStack {
     } elseif ($AutoFlow) {
         $llamaReady = Get-LlamaServer
         if ($llamaReady -and (-not (Test-Path (Join-Path $InstallDir 'embedder.json')))) {
-            Write-Info 'auto-selecting recommended embedder microsoft/harrier-oss-v1-0.6b (Q8_0, 1024d)'
-            Write-EmbedderLauncher -Directory $InstallDir -LlamaExe $llamaReady -Repo 'SuperPauly/harrier-oss-v1-0.6b-gguf' -Quant 'Q8_0' -Pooling 'last' -Label 'harrier-oss-v1-0.6b' | Out-Null
-            $modelPath = Get-EmbedderModelFile -Repo 'SuperPauly/harrier-oss-v1-0.6b-gguf' -Quant 'Q8_0' -ModelsDir (Join-Path $DataDir 'models')
+            $auto = Get-AutoEmbedderPreset
+            Write-Info "auto-selecting recommended embedder microsoft/harrier-oss-v1-0.6b ($($auto.Quant) ~373 MB, 1024d)"
+            Write-EmbedderLauncher -Directory $InstallDir -LlamaExe $llamaReady -Repo $auto.Repo -Quant $auto.Quant -Pooling $auto.Pooling -Label $auto.Label | Out-Null
+            $modelPath = Get-EmbedderModelFile -Repo $auto.Repo -Quant $auto.Quant -ModelsDir (Join-Path $DataDir 'models')
             if ($modelPath) {
-                Write-EmbedderJson -Path (Join-Path $InstallDir 'embedder.json') -Command $llamaReady -ModelPath $modelPath -Pooling 'last'
+                Write-EmbedderJson -Path (Join-Path $InstallDir 'embedder.json') -Command $llamaReady -ModelPath $modelPath -Pooling $auto.Pooling
             }
             Set-EmbedderEnv -Path $envPath -Url 'http://127.0.0.1:8082'
         } elseif (-not (Test-Path (Join-Path $InstallDir 'embedder.json'))) {
@@ -2800,13 +2928,7 @@ function Install-NativeStack {
         }
         if ($llama) {
             $model = if ($AutoFlow) {
-                [pscustomobject]@{
-                    Label = 'harrier-oss-v1-0.6b'
-                    Repo = 'SuperPauly/harrier-oss-v1-0.6b-gguf'
-                    Quant = 'Q8_0'
-                    Pooling = 'last'
-                    Url = 'https://huggingface.co/microsoft/harrier-oss-v1-0.6b'
-                }
+                Get-AutoEmbedderPreset
             } else {
                 Select-EmbeddingModel
             }

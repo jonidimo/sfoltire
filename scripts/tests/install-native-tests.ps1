@@ -509,6 +509,21 @@ try {
     Check 'Resolve-InstallMode: SFOLTIRE_INSTALL_MODE=docker selects docker' `
         ((Resolve-InstallMode -EnvMode 'docker') -eq 'docker')
 
+    $nativeSum = Format-NativeSummary -InstallDirPath 'C:\sfoltire' -PgDataPath 'C:\data\pgdata' -Port 5433 -WebUiUrl 'http://127.0.0.1:8083'
+    Check 'Format-NativeSummary: surfaces 1-click Web UI embedder install hint' `
+        ($nativeSum.Contains('1024d local embedder') -and $nativeSum.Contains('Settings'))
+
+    $dkEnv = Join-Path $tmpRoot 'docker-pw.env'
+    Set-Content -Path $dkEnv -Encoding ASCII -Value "DATABASE_URL=postgres://sfoltire:CHANGE_ME@127.0.0.1:5433/sfoltire`nSFOLTIRE_PG_PASSWORD=CHANGE_ME"
+    $rotated = Set-DockerEnvPassword -EnvPath $dkEnv
+    $rotPw = Get-EnvValue -Path $dkEnv -Key 'SFOLTIRE_PG_PASSWORD'
+    $rotDb = Get-EnvValue -Path $dkEnv -Key 'DATABASE_URL'
+    Check 'Set-DockerEnvPassword: rotates CHANGE_ME in password and DATABASE_URL' `
+        ($rotated -and $rotPw.Length -eq 24 -and ($rotPw -ne 'CHANGE_ME') -and $rotDb.Contains($rotPw) -and (-not $rotDb.Contains('CHANGE_ME')))
+    $rotatedAgain = Set-DockerEnvPassword -EnvPath $dkEnv
+    Check 'Set-DockerEnvPassword: preserves an already-configured password' `
+        ((-not $rotatedAgain) -and ((Get-EnvValue -Path $dkEnv -Key 'SFOLTIRE_PG_PASSWORD') -eq $rotPw))
+
     # Positive end-to-end `Install-LlamaCppZip` SHA-256 `digest` verification & extraction.
     $llamaOkRoot = Join-Path $tmpRoot 'llama-digest-ok'
     New-Item -ItemType Directory -Path $llamaOkRoot -Force | Out-Null
@@ -554,6 +569,89 @@ try {
         Set-Item -Path Function:Get-File -Value $origGetFileLlama
         $InstallDir = $origInstallDirLlama
     }
+
+    # Get-File download path: curl.exe flags, temp cleanup, PS 5.1 fallback.
+    $curlArgs = @(Get-CurlDownloadArguments -Url 'https://example.invalid/m.gguf' -Out 'C:\x\m.gguf.part')
+    $oIndex = [array]::IndexOf($curlArgs, '-o')
+    Check 'Get-CurlDownloadArguments: -fL --progress-bar --retry, -o <tmp>, URL last' `
+        (($curlArgs -contains '-fL') -and ($curlArgs -contains '--progress-bar') -and ($curlArgs -contains '--retry') -and
+            ($oIndex -ge 0) -and ($curlArgs[$oIndex + 1] -eq 'C:\x\m.gguf.part') -and
+            ($curlArgs[-1] -eq 'https://example.invalid/m.gguf'))
+    $resolvedCurl = Get-CurlExePath
+    Check 'Get-CurlExePath: returns null or a real curl.exe path' `
+        (($null -eq $resolvedCurl) -or ((Split-Path -Leaf $resolvedCurl) -eq 'curl.exe'))
+
+    $installAst = [System.Management.Automation.Language.Parser]::ParseFile($installPath, [ref]$null, [ref]$null)
+    $bareCurl = @($installAst.FindAll({
+                param($node)
+                ($node -is [System.Management.Automation.Language.CommandAst]) -and
+                    (@('curl', 'wget') -contains $node.GetCommandName())
+            }, $true))
+    Check 'install.ps1: never invokes bare curl/wget (Invoke-WebRequest aliases in PS 5.1)' ($bareCurl.Count -eq 0)
+
+    $dlRoot = Join-Path $tmpRoot 'download-tests'
+    New-Item -ItemType Directory -Path $dlRoot -Force | Out-Null
+    $origCurlPath = (Get-Command Get-CurlExePath).ScriptBlock
+    $origCurlInvoke = (Get-Command Invoke-CurlDownload).ScriptBlock
+    try {
+        $script:CurlCalls = @()
+        $script:CurlExit = 0
+        function Get-CurlExePath { return 'C:\Windows\System32\curl.exe' }
+        function Invoke-CurlDownload {
+            param([string]$CurlExe, [string[]]$Arguments)
+            $script:CurlCalls += , @($CurlExe, $Arguments)
+            $target = $Arguments[[array]::IndexOf($Arguments, '-o') + 1]
+            Set-Content -Path $target -Value 'payload' -Encoding ASCII
+            return $script:CurlExit
+        }
+        $okOut = Join-Path $dlRoot 'ok.bin'
+        $okThrew = $false
+        try { Get-File -Url 'https://example.invalid/ok.bin' -Out $okOut } catch { $okThrew = $true }
+        $okCall = $script:CurlCalls[0]
+        Check 'Get-File: curl.exe success moves temp file into place' `
+            ((-not $okThrew) -and (Test-Path $okOut) -and (-not (Test-Path "$okOut.part")))
+        Check 'Get-File: invokes curl.exe (not bare curl) with -fL --progress-bar -o <tmp>' `
+            (($script:CurlCalls.Count -eq 1) -and ((Split-Path -Leaf $okCall[0]) -eq 'curl.exe') -and
+                ($okCall[1] -contains '-fL') -and ($okCall[1] -contains '--progress-bar') -and
+                ($okCall[1][[array]::IndexOf($okCall[1], '-o') + 1] -eq "$okOut.part"))
+
+        $script:CurlExit = 22
+        $badOut = Join-Path $dlRoot 'bad.bin'
+        $badThrew = $false
+        try { Get-File -Url 'https://example.invalid/bad.bin' -Out $badOut } catch { $badThrew = $true }
+        Check 'Get-File: curl.exe nonzero exit throws and deletes the .part temp file' `
+            ($badThrew -and (-not (Test-Path "$badOut.part")) -and (-not (Test-Path $badOut)))
+
+        function Get-CurlExePath { return $null }
+        $script:IwrProgress = $null
+        $script:CurlCalls = @()
+        function Invoke-WebRequest {
+            param([string]$Uri, [string]$OutFile, [switch]$UseBasicParsing)
+            $script:IwrProgress = $ProgressPreference
+            Set-Content -Path $OutFile -Value 'payload' -Encoding ASCII
+        }
+        $ProgressPreference = 'Continue'
+        $fbOut = Join-Path $dlRoot 'fallback.bin'
+        $fbThrew = $false
+        try { Get-File -Url 'https://example.invalid/fallback.bin' -Out $fbOut } catch { $fbThrew = $true }
+        Check 'Get-File: no curl.exe falls back to Invoke-WebRequest with SilentlyContinue progress' `
+            ((-not $fbThrew) -and ($script:CurlCalls.Count -eq 0) -and ($script:IwrProgress -eq 'SilentlyContinue') -and
+                (Test-Path $fbOut) -and (-not (Test-Path "$fbOut.part")))
+        Check 'Get-File: fallback restores the caller ProgressPreference' ($ProgressPreference -eq 'Continue')
+        $ProgressPreference = 'SilentlyContinue'
+    } finally {
+        if (Test-Path Function:Invoke-WebRequest) { Remove-Item -Path Function:Invoke-WebRequest -Force }
+        Set-Item -Path Function:Get-CurlExePath -Value $origCurlPath
+        Set-Item -Path Function:Invoke-CurlDownload -Value $origCurlInvoke
+    }
+
+    # Auto-flow embedder matches the Web UI `harrier-q4` preset.
+    $autoPreset = Get-AutoEmbedderPreset
+    Check 'Get-AutoEmbedderPreset: Harrier Q4_K_M (Web UI harrier-q4), pooling last' `
+        (($autoPreset.Quant -eq 'Q4_K_M') -and ($autoPreset.Repo -eq 'SuperPauly/harrier-oss-v1-0.6b-gguf') -and ($autoPreset.Pooling -eq 'last'))
+    $nativeText = (Get-Command Install-NativeStack).ScriptBlock.ToString()
+    Check 'Install-NativeStack: auto embedder path uses Get-AutoEmbedderPreset, no hardcoded Q8_0' `
+        ($nativeText.Contains('Get-AutoEmbedderPreset') -and (-not $nativeText.Contains('Q8_0')))
 } finally {
     Remove-Item -Path $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item Env:SFOLTIRE_NO_MAIN -ErrorAction SilentlyContinue

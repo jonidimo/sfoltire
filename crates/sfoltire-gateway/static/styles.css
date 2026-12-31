@@ -1039,6 +1039,9 @@ th.num { text-align: right; }
   margin-top: 12px; padding: 13px; border: 1px dashed var(--line);
   border-radius: 6px; background: var(--panel-2);
 }
+/* Author `display` rules (e.g. .version-banner's flex) beat the UA
+   `[hidden] { display: none }`, so `el.hidden = true` was a visual no-op. */
+[hidden] { display: none !important; }
 .version-banner {
   display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
   padding: 9px 18px; border-bottom: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));

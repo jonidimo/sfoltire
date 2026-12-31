@@ -10,7 +10,7 @@
 class Sfoltire < Formula
   desc "100% offline OpenAI-compatible Context Gateway, 4-leg RAG, and Truth Ledger"
   homepage "https://github.com/jonidimo/sfoltire"
-  version "0.2.1"
+  version "0.2.2"
   license "AGPL-3.0-only"
 
   on_macos do

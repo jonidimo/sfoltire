@@ -543,6 +543,62 @@ MULTI_PORT_PICK="$( (
   && check "choose_upstream_port sets clean numeric port when multiple LLMs are active" ok \
   || check "choose_upstream_port sets clean numeric port when multiple LLMs are active" fail
 
+# repair_native_env_defaults fills missing bind/upstream and replaces Docker hostnames with 127.0.0.1
+NATIVE_ENV_TEST="$TMP_HOME/repair-native.env"
+printf 'SFOLTIRE_UPSTREAM=http://host.docker.internal:8080/v1\n' >"$NATIVE_ENV_TEST"
+repair_native_env_defaults "$NATIVE_ENV_TEST" 11434 >/dev/null
+[ "$(env_value_of "$NATIVE_ENV_TEST" SFOLTIRE_BIND)" = "127.0.0.1:8083" ] \
+  && [ "$(env_value_of "$NATIVE_ENV_TEST" SFOLTIRE_UPSTREAM)" = "http://127.0.0.1:11434/v1" ] \
+  && [ "$(env_value_of "$NATIVE_ENV_TEST" SFOLTIRE_UPSTREAM_MAX_CTX)" = "0" ] \
+  && check "repair_native_env_defaults replaces host.docker.internal and sets bind/max_ctx defaults" ok \
+  || check "repair_native_env_defaults replaces host.docker.internal and sets bind/max_ctx defaults" fail
+
+# ensure_docker_env_password rotates CHANGE_ME and preserves existing real passwords
+DOCKER_ENV_TEST="$TMP_HOME/docker-pw.env"
+printf 'DATABASE_URL=postgres://sfoltire:CHANGE_ME@127.0.0.1:5433/sfoltire\nSFOLTIRE_PG_PASSWORD=CHANGE_ME\n' >"$DOCKER_ENV_TEST"
+ensure_docker_env_password "$DOCKER_ENV_TEST" >/dev/null
+NEW_DK_PW="$(env_value_of "$DOCKER_ENV_TEST" SFOLTIRE_PG_PASSWORD)"
+NEW_DK_DB="$(env_value_of "$DOCKER_ENV_TEST" DATABASE_URL)"
+[ "${#NEW_DK_PW}" -eq 24 ] && [ "$NEW_DK_PW" != "CHANGE_ME" ] \
+  && printf '%s' "$NEW_DK_DB" | grep -Fq "$NEW_DK_PW" \
+  && ! printf '%s' "$NEW_DK_DB" | grep -Fq "CHANGE_ME" \
+  && check "ensure_docker_env_password rotates CHANGE_ME in both SFOLTIRE_PG_PASSWORD and DATABASE_URL" ok \
+  || check "ensure_docker_env_password rotates CHANGE_ME in both SFOLTIRE_PG_PASSWORD and DATABASE_URL" fail
+ensure_docker_env_password "$DOCKER_ENV_TEST" >/dev/null
+[ "$(env_value_of "$DOCKER_ENV_TEST" SFOLTIRE_PG_PASSWORD)" = "$NEW_DK_PW" ] \
+  && check "ensure_docker_env_password preserves an already-configured password" ok \
+  || check "ensure_docker_env_password preserves an already-configured password" fail
+
+# render_ready_box in native mode explains missing Docker embedder sidecar + reboot + PATH
+READY_NATIVE_OUT="$( (
+  OS="linux"
+  BIN_DIR="$TMP_HOME/not-on-path-bin"
+  UI_UNICODE=0
+  port_open() { return 1; }
+  render_ready_box "native" "http://127.0.0.1:8080/v1" "12"
+) )"
+printf '%s\n' "$READY_NATIVE_OUT" | grep -Fq "does not run a Docker embedder sidecar" \
+  && printf '%s\n' "$READY_NATIVE_OUT" | grep -Fq "Settings" \
+  && printf '%s\n' "$READY_NATIVE_OUT" | grep -Fq "after reboot" \
+  && printf '%s\n' "$READY_NATIVE_OUT" | grep -Fq 'export PATH="$HOME/.local/bin:$PATH"' \
+  && check "render_ready_box native mode surfaces sidecar, 1-click embedder, reboot, and PATH hints" ok \
+  || check "render_ready_box native mode surfaces sidecar, 1-click embedder, reboot, and PATH hints" fail
+
+# gateway_health_db_ok checks db_ok=true accurately
+GW_HEALTH_OK="$( (
+  have() { [ "$1" = "curl" ]; }
+  curl() { printf '{"ok":true,"db_ok":true}\n'; }
+  gateway_health_db_ok && printf 'yes' || printf 'no'
+) )"
+GW_HEALTH_BAD="$( (
+  have() { [ "$1" = "curl" ]; }
+  curl() { printf '{"ok":false,"db_ok":false}\n'; }
+  gateway_health_db_ok && printf 'yes' || printf 'no'
+) )"
+[ "$GW_HEALTH_OK" = "yes" ] && [ "$GW_HEALTH_BAD" = "no" ] \
+  && check "gateway_health_db_ok distinguishes db_ok=true from db_ok=false" ok \
+  || check "gateway_health_db_ok distinguishes db_ok=true from db_ok=false" fail
+
 if [ "$FAILURES" -ne 0 ]; then
   printf 'FAILURES: %s\n' "$FAILURES"
   exit 1

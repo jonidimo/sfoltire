@@ -147,7 +147,8 @@ impl Harness {
 /// JSON shape used by each harness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Schema {
-    /// OpenCode: `mcp.<name>` (`type: "local"` for stdio, `type: "remote"` for HTTP).
+    /// OpenCode: V2 `mcp.servers.<name>` (default for new / V2 configs) with
+    /// backward-compatible in-place handling for legacy V1 `mcp.<name>` files.
     OpenCode,
     /// Claude Code / Cursor / LM Studio / MinAgent / Gentle Shell: `mcpServers.<name>`.
     McpServers,
@@ -391,7 +392,7 @@ pub fn detect(ctx: &IntegrateContext) -> Vec<Detected> {
         found.push(Detected {
             harness: Harness::OpenCode,
             target: opencode_path,
-            detail: "MCP server (mcp.sfoltire)".to_string(),
+            detail: "MCP server (mcp.servers.sfoltire)".to_string(),
         });
     }
     if claude {
@@ -862,36 +863,63 @@ fn eol(text: &str) -> &'static str {
     }
 }
 
+/// True when an existing OpenCode `mcp` object uses the legacy V1 flat layout
+/// (`mcp.<server>`) instead of the OpenCode V2 nested `mcp.servers.<server>` layout.
+fn opencode_mcp_is_legacy_v1(mcp_obj: &Object) -> bool {
+    !mcp_obj.members.iter().any(|m| m.key == "servers")
+        && mcp_obj.members.iter().any(|m| m.key != "timeout")
+}
+
+#[derive(Clone, Copy)]
+struct EntryLayout<'a> {
+    indent: &'a str,
+    unit: &'a str,
+    newline: &'a str,
+}
+
 fn render_entry(
     exe: &str,
     exe_dir: &str,
     schema: Schema,
+    opencode_v2: bool,
     transport: Transport<'_>,
-    indent: &str,
-    unit: &str,
-    newline: &str,
+    layout: EntryLayout<'_>,
 ) -> String {
     let exe = serde_json::to_string(exe).unwrap_or_else(|_| "\"sfoltire\"".to_string());
     let cwd = serde_json::to_string(exe_dir).unwrap_or_else(|_| "\".\"".to_string());
+    let EntryLayout {
+        indent,
+        unit,
+        newline,
+    } = layout;
     let inner = format!("{indent}{unit}");
-    match (schema, transport) {
-        (Schema::OpenCode, Transport::Stdio) => format!(
+    match (schema, opencode_v2, transport) {
+        (Schema::OpenCode, true, Transport::Stdio) => format!(
+            "{{{newline}{inner}\"type\": \"local\",{newline}{inner}\"command\": [{exe}, \"mcp\"],{newline}{inner}\"cwd\": {cwd},{newline}{inner}\"protocol\": \"legacy\"{newline}{indent}}}"
+        ),
+        (Schema::OpenCode, true, Transport::Http { url }) => {
+            let url = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".to_string());
+            format!(
+                "{{{newline}{inner}\"type\": \"remote\",{newline}{inner}\"url\": {url},{newline}{inner}\"oauth\": false,{newline}{inner}\"protocol\": \"legacy\"{newline}{indent}}}"
+            )
+        }
+        (Schema::OpenCode, false, Transport::Stdio) => format!(
             "{{{newline}{inner}\"type\": \"local\",{newline}{inner}\"command\": [{exe}, \"mcp\"],{newline}{inner}\"cwd\": {cwd},{newline}{inner}\"enabled\": true{newline}{indent}}}"
         ),
-        (Schema::OpenCode, Transport::Http { url }) => {
+        (Schema::OpenCode, false, Transport::Http { url }) => {
             let url = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".to_string());
             format!(
                 "{{{newline}{inner}\"type\": \"remote\",{newline}{inner}\"url\": {url},{newline}{inner}\"enabled\": true{newline}{indent}}}"
             )
         }
-        (Schema::McpServers | Schema::Antigravity, Transport::Stdio) => format!(
+        (Schema::McpServers | Schema::Antigravity, _, Transport::Stdio) => format!(
             "{{{newline}{inner}\"command\": {exe},{newline}{inner}\"args\": [\"mcp\"],{newline}{inner}\"cwd\": {cwd}{newline}{indent}}}"
         ),
-        (Schema::Antigravity, Transport::Http { url }) => {
+        (Schema::Antigravity, _, Transport::Http { url }) => {
             let url = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".to_string());
             format!("{{{newline}{inner}\"url\": {url}{newline}{indent}}}")
         }
-        (Schema::McpServers, Transport::Http { url }) => {
+        (Schema::McpServers, _, Transport::Http { url }) => {
             let url = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".to_string());
             format!(
                 "{{{newline}{inner}\"type\": \"http\",{newline}{inner}\"url\": {url}{newline}{indent}}}"
@@ -906,11 +934,30 @@ fn entry_fields(
     exe: &str,
     exe_dir: &str,
     schema: Schema,
+    opencode_v2: bool,
     transport: Transport<'_>,
 ) -> Vec<(&'static str, Value)> {
     let mcp = || Value::Array(vec![Value::String("mcp".to_string())]);
-    match (schema, transport) {
-        (Schema::OpenCode, Transport::Stdio) => vec![
+    match (schema, opencode_v2, transport) {
+        (Schema::OpenCode, true, Transport::Stdio) => vec![
+            ("type", Value::String("local".to_string())),
+            (
+                "command",
+                Value::Array(vec![
+                    Value::String(exe.to_string()),
+                    Value::String("mcp".to_string()),
+                ]),
+            ),
+            ("cwd", Value::String(exe_dir.to_string())),
+            ("protocol", Value::String("legacy".to_string())),
+        ],
+        (Schema::OpenCode, true, Transport::Http { url }) => vec![
+            ("type", Value::String("remote".to_string())),
+            ("url", Value::String(url.to_string())),
+            ("oauth", Value::Bool(false)),
+            ("protocol", Value::String("legacy".to_string())),
+        ],
+        (Schema::OpenCode, false, Transport::Stdio) => vec![
             ("type", Value::String("local".to_string())),
             (
                 "command",
@@ -922,20 +969,20 @@ fn entry_fields(
             ("cwd", Value::String(exe_dir.to_string())),
             ("enabled", Value::Bool(true)),
         ],
-        (Schema::OpenCode, Transport::Http { url }) => vec![
+        (Schema::OpenCode, false, Transport::Http { url }) => vec![
             ("type", Value::String("remote".to_string())),
             ("url", Value::String(url.to_string())),
             ("enabled", Value::Bool(true)),
         ],
-        (Schema::McpServers | Schema::Antigravity, Transport::Stdio) => vec![
+        (Schema::McpServers | Schema::Antigravity, _, Transport::Stdio) => vec![
             ("command", Value::String(exe.to_string())),
             ("args", mcp()),
             ("cwd", Value::String(exe_dir.to_string())),
         ],
-        (Schema::Antigravity, Transport::Http { url }) => {
+        (Schema::Antigravity, _, Transport::Http { url }) => {
             vec![("url", Value::String(url.to_string()))]
         }
-        (Schema::McpServers, Transport::Http { url }) => vec![
+        (Schema::McpServers, _, Transport::Http { url }) => vec![
             ("type", Value::String("http".to_string())),
             ("url", Value::String(url.to_string())),
         ],
@@ -944,13 +991,23 @@ fn entry_fields(
 
 fn is_obsolete_transport_member(
     schema: Schema,
+    opencode_v2: bool,
     transport: Transport<'_>,
     key: &str,
     masked_value: &str,
 ) -> bool {
-    match (schema, transport) {
-        (Schema::OpenCode, Transport::Stdio) => matches!(key, "url" | "serverUrl"),
-        (Schema::McpServers | Schema::Antigravity, Transport::Stdio) => {
+    match (schema, opencode_v2, transport) {
+        (Schema::OpenCode, true, Transport::Stdio) => {
+            matches!(key, "url" | "serverUrl" | "oauth" | "enabled")
+        }
+        (Schema::OpenCode, true, Transport::Http { .. }) => {
+            matches!(key, "command" | "cwd" | "args" | "serverUrl" | "enabled")
+        }
+        (Schema::OpenCode, false, Transport::Stdio) => matches!(key, "url" | "serverUrl"),
+        (Schema::OpenCode, false, Transport::Http { .. }) => {
+            matches!(key, "command" | "cwd" | "args" | "serverUrl")
+        }
+        (Schema::McpServers | Schema::Antigravity, _, Transport::Stdio) => {
             if matches!(key, "url" | "serverUrl") {
                 true
             } else if key == "type" {
@@ -964,13 +1021,10 @@ fn is_obsolete_transport_member(
                 false
             }
         }
-        (Schema::OpenCode, Transport::Http { .. }) => {
-            matches!(key, "command" | "cwd" | "args" | "serverUrl")
-        }
-        (Schema::Antigravity, Transport::Http { .. }) => {
+        (Schema::Antigravity, _, Transport::Http { .. }) => {
             matches!(key, "command" | "args" | "cwd" | "type" | "serverUrl")
         }
-        (Schema::McpServers, Transport::Http { .. }) => {
+        (Schema::McpServers, _, Transport::Http { .. }) => {
             matches!(key, "command" | "args" | "cwd" | "serverUrl")
         }
     }
@@ -987,7 +1041,35 @@ fn render_compact(value: &Value) -> String {
 }
 
 fn fresh_document(exe: &str, exe_dir: &str, schema: Schema, transport: Transport<'_>) -> String {
-    let entry = render_entry(exe, exe_dir, schema, transport, "    ", "  ", "\n");
+    if schema == Schema::OpenCode {
+        let entry = render_entry(
+            exe,
+            exe_dir,
+            schema,
+            true,
+            transport,
+            EntryLayout {
+                indent: "      ",
+                unit: "  ",
+                newline: "\n",
+            },
+        );
+        return format!(
+            "{{\n  \"$schema\": \"https://opencode.ai/config.json\",\n  \"mcp\": {{\n    \"servers\": {{\n      \"{MCP_NAME}\": {entry}\n    }}\n  }}\n}}\n"
+        );
+    }
+    let entry = render_entry(
+        exe,
+        exe_dir,
+        schema,
+        false,
+        transport,
+        EntryLayout {
+            indent: "    ",
+            unit: "  ",
+            newline: "\n",
+        },
+    );
     format!(
         "{{\n  \"{}\": {{\n    \"{}\": {entry}\n  }}\n}}\n",
         schema.parent_key(),
@@ -1075,17 +1157,38 @@ pub fn merge_mcp_json_with_transport(
             let indent = members_indent(text, &root, &unit, None);
             let child_indent = format!("{indent}{unit}");
             let newline = eol(text);
-            let entry = render_entry(
-                &exe,
-                &exe_dir,
-                schema,
-                transport,
-                &child_indent,
-                &unit,
-                newline,
-            );
-            let container =
-                format!("{{{newline}{child_indent}\"{MCP_NAME}\": {entry}{newline}{indent}}}");
+            let container = if schema == Schema::OpenCode {
+                let grand_indent = format!("{child_indent}{unit}");
+                let entry = render_entry(
+                    &exe,
+                    &exe_dir,
+                    schema,
+                    true,
+                    transport,
+                    EntryLayout {
+                        indent: &grand_indent,
+                        unit: &unit,
+                        newline,
+                    },
+                );
+                format!(
+                    "{{{newline}{child_indent}\"servers\": {{{newline}{grand_indent}\"{MCP_NAME}\": {entry}{newline}{child_indent}}}{newline}{indent}}}"
+                )
+            } else {
+                let entry = render_entry(
+                    &exe,
+                    &exe_dir,
+                    schema,
+                    false,
+                    transport,
+                    EntryLayout {
+                        indent: &child_indent,
+                        unit: &unit,
+                        newline,
+                    },
+                );
+                format!("{{{newline}{child_indent}\"{MCP_NAME}\": {entry}{newline}{indent}}}")
+            };
             edits.extend(append_fields(
                 text,
                 &root,
@@ -1100,13 +1203,73 @@ pub fn merge_mcp_json_with_transport(
                     schema.parent_key()
                 ));
             }
-            let container = parse_object_at(bytes, parent.value.start)?;
-            let unit = object_unit(text, &container, Some(parent.key_start));
-            let indent = members_indent(text, &container, &unit, Some(parent.key_start));
+            let parent_obj = parse_object_at(bytes, parent.value.start)?;
+            let opencode_v2 = schema == Schema::OpenCode && !opencode_mcp_is_legacy_v1(&parent_obj);
+
+            if opencode_v2 && !parent_obj.members.iter().any(|m| m.key == "servers") {
+                let unit = object_unit(text, &parent_obj, Some(parent.key_start));
+                let indent = members_indent(text, &parent_obj, &unit, Some(parent.key_start));
+                let child_indent = format!("{indent}{unit}");
+                let newline = eol(text);
+                let entry = render_entry(
+                    &exe,
+                    &exe_dir,
+                    schema,
+                    true,
+                    transport,
+                    EntryLayout {
+                        indent: &child_indent,
+                        unit: &unit,
+                        newline,
+                    },
+                );
+                let servers_block =
+                    format!("{{{newline}{child_indent}\"{MCP_NAME}\": {entry}{newline}{indent}}}");
+                edits.extend(append_fields(
+                    text,
+                    &parent_obj,
+                    &[("servers", servers_block)],
+                    &indent,
+                ));
+                return Ok(apply_edits(text, edits));
+            }
+
+            let (container, container_owner_key) = if opencode_v2 {
+                let servers_member = parent_obj
+                    .members
+                    .iter()
+                    .find(|m| m.key == "servers")
+                    .ok_or_else(|| "mcp.servers missing during merge".to_string())?;
+                if bytes.get(servers_member.value.start) != Some(&b'{') {
+                    return Err(
+                        "\"mcp.servers\" exists but is not a JSON object; refusing to overwrite it"
+                            .to_string(),
+                    );
+                }
+                (
+                    parse_object_at(bytes, servers_member.value.start)?,
+                    Some(servers_member.key_start),
+                )
+            } else {
+                (parent_obj, Some(parent.key_start))
+            };
+
+            let unit = object_unit(text, &container, container_owner_key);
+            let indent = members_indent(text, &container, &unit, container_owner_key);
             match container.members.iter().find(|m| m.key == MCP_NAME) {
                 None => {
-                    let entry =
-                        render_entry(&exe, &exe_dir, schema, transport, &indent, &unit, eol(text));
+                    let entry = render_entry(
+                        &exe,
+                        &exe_dir,
+                        schema,
+                        opencode_v2,
+                        transport,
+                        EntryLayout {
+                            indent: &indent,
+                            unit: &unit,
+                            newline: eol(text),
+                        },
+                    );
                     edits.extend(append_fields(
                         text,
                         &container,
@@ -1121,10 +1284,13 @@ pub fn merge_mcp_json_with_transport(
                         &exe,
                         &exe_dir,
                         schema,
+                        opencode_v2,
                         transport,
-                        &entry_indent,
-                        "  ",
-                        eol(text),
+                        EntryLayout {
+                            indent: &entry_indent,
+                            unit: "  ",
+                            newline: eol(text),
+                        },
                     );
                     edits.push((entry.value.start, entry.value.end, rendered));
                 }
@@ -1143,7 +1309,17 @@ pub fn merge_mcp_json_with_transport(
                             .iter()
                             .find(|m| m.key == schema.parent_key())
                             .ok_or_else(|| "parent key missing during merge".to_string())?;
-                        let cur_container = parse_object_at(cur_bytes, cur_parent.value.start)?;
+                        let cur_parent_obj = parse_object_at(cur_bytes, cur_parent.value.start)?;
+                        let cur_container = if opencode_v2 {
+                            let cur_servers = cur_parent_obj
+                                .members
+                                .iter()
+                                .find(|m| m.key == "servers")
+                                .ok_or_else(|| "mcp.servers missing during merge".to_string())?;
+                            parse_object_at(cur_bytes, cur_servers.value.start)?
+                        } else {
+                            cur_parent_obj
+                        };
                         let cur_entry = cur_container
                             .members
                             .iter()
@@ -1153,6 +1329,7 @@ pub fn merge_mcp_json_with_transport(
                         let obsolete_idx = current.members.iter().position(|m| {
                             is_obsolete_transport_member(
                                 schema,
+                                opencode_v2,
                                 transport,
                                 &m.key,
                                 &cur_masked[m.value.start..m.value.end],
@@ -1172,7 +1349,9 @@ pub fn merge_mcp_json_with_transport(
                             );
                             let mut inner_edits = Vec::new();
                             let mut missing: Vec<(&str, String)> = Vec::new();
-                            for (name, value) in entry_fields(&exe, &exe_dir, schema, transport) {
+                            for (name, value) in
+                                entry_fields(&exe, &exe_dir, schema, opencode_v2, transport)
+                            {
                                 match current.members.iter().find(|m| m.key == name) {
                                     Some(found) => {
                                         let same = serde_json::from_str::<Value>(
@@ -1315,35 +1494,55 @@ fn removal_edits(text: &str, container: &Object, index: usize) -> Vec<Edit> {
 /// Remove only the sfoltire MCP entry. Returns `None` when nothing changed.
 /// The rest of the file is left byte-for-byte as it was.
 pub fn remove_mcp_json(existing: &str, schema: Schema) -> Result<Option<String>, String> {
-    let masked = mask_jsonc(existing);
-    serde_json::from_str::<Value>(&masked[bom_len(existing)..])
-        .map_err(|e| format!("invalid JSON: {e}"))?;
-    let bytes = masked.as_bytes();
-    let root_open = skip_ws(bytes, bom_len(existing));
-    if bytes.get(root_open) != Some(&b'{') {
-        return Err("root JSON value is not an object".to_string());
+    let mut working = existing.to_string();
+    let mut changed = false;
+    loop {
+        let masked = mask_jsonc(&working);
+        serde_json::from_str::<Value>(&masked[bom_len(&working)..])
+            .map_err(|e| format!("invalid JSON: {e}"))?;
+        let bytes = masked.as_bytes();
+        let root_open = skip_ws(bytes, bom_len(&working));
+        if bytes.get(root_open) != Some(&b'{') {
+            return Err("root JSON value is not an object".to_string());
+        }
+        let root = parse_object_at(bytes, root_open)?;
+        let Some(parent_index) = root
+            .members
+            .iter()
+            .position(|m| m.key == schema.parent_key())
+        else {
+            break;
+        };
+        let parent = &root.members[parent_index];
+        if bytes.get(parent.value.start) != Some(&b'{') {
+            break;
+        }
+        let container = parse_object_at(bytes, parent.value.start)?;
+        // OpenCode V2 stores servers under `mcp.servers.<name>`; check there first,
+        // then also clean any legacy V1 `mcp.<name>` entry.
+        if schema == Schema::OpenCode {
+            if let Some(servers_member) = container.members.iter().find(|m| m.key == "servers") {
+                if bytes.get(servers_member.value.start) == Some(&b'{') {
+                    let servers_obj = parse_object_at(bytes, servers_member.value.start)?;
+                    if let Some(entry_index) =
+                        servers_obj.members.iter().position(|m| m.key == MCP_NAME)
+                    {
+                        let edit = removal_edits(&working, &servers_obj, entry_index);
+                        working = apply_edits(&working, edit);
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        let Some(entry_index) = container.members.iter().position(|m| m.key == MCP_NAME) else {
+            break;
+        };
+        let edit = removal_edits(&working, &container, entry_index);
+        working = apply_edits(&working, edit);
+        changed = true;
     }
-    let root = parse_object_at(bytes, root_open)?;
-    let Some(parent_index) = root
-        .members
-        .iter()
-        .position(|m| m.key == schema.parent_key())
-    else {
-        return Ok(None);
-    };
-    let parent = &root.members[parent_index];
-    if bytes.get(parent.value.start) != Some(&b'{') {
-        return Ok(None);
-    }
-    let container = parse_object_at(bytes, parent.value.start)?;
-    let Some(entry_index) = container.members.iter().position(|m| m.key == MCP_NAME) else {
-        return Ok(None);
-    };
-    // Only our entry is removed. An empty `mcp`/`mcpServers` object stays
-    // behind when it was the last one: dropping a key the user may own would
-    // be worse than leaving an inert empty object.
-    let edit = removal_edits(existing, &container, entry_index);
-    Ok(Some(apply_edits(existing, edit)))
+    Ok(changed.then_some(working))
 }
 
 // ── file operations (tested in temp dirs) ─────────────────────────────────
@@ -1569,13 +1768,13 @@ fn print_claude_snippet(ctx: &IntegrateContext, project: Option<&str>) {
     );
 }
 
-/// Copy-ready OpenCode provider block. A *separate* provider is required:
+/// Copy-ready OpenCode V2 provider block. A *separate* provider is required:
 /// overriding the built-in `ollama` provider's `baseURL` makes OpenCode derive
 /// `/api/tags` discovery from the sfoltire proxy, which answers with
 /// `UnsupportedPackageError`.
 fn print_opencode_provider_snippet(ctx: &IntegrateContext, project: Option<&str>) {
     let base_url = ctx.openai_base_url(project);
-    println!("    # OpenCode: add a SEPARATE provider (keep the native ollama one untouched);");
+    println!("    # OpenCode V2: add a SEPARATE provider (keep the native ollama one untouched);");
     println!(
         "    # merge this into ~/.config/opencode/opencode.json (or a project opencode.json):"
     );
@@ -1586,6 +1785,7 @@ fn print_opencode_provider_snippet(ctx: &IntegrateContext, project: Option<&str>
     println!("          \"name\": \"sfoltire\",");
     println!("          \"package\": \"@opencode/ai/providers/openai-compatible\",");
     println!("          \"settings\": {{ \"baseURL\": \"{base_url}\" }},");
+    println!("          \"discovery\": {{ \"format\": \"openai\" }},");
     println!("          \"models\": {{ \"<model-id>\": {{}} }}");
     println!("        }}");
     println!("      }}");
@@ -2258,12 +2458,12 @@ mod tests {
         assert!(!merged.contains(",,"), "{merged}");
         let value: Value = serde_json::from_str(&strip_jsonc(&merged)).unwrap();
         assert_eq!(value["theme"], "dark");
-        assert!(value["mcp"]["sfoltire"].is_object());
+        assert!(value["mcp"]["servers"]["sfoltire"].is_object());
         // Uninstall removes only our entry; the empty container stays behind.
         let removed = remove_mcp_json(&merged, Schema::OpenCode).unwrap().unwrap();
         let value: Value = serde_json::from_str(&strip_jsonc(&removed)).unwrap();
         assert_eq!(value["theme"], "dark");
-        assert!(value["mcp"].as_object().unwrap().is_empty());
+        assert!(value["mcp"]["servers"].as_object().unwrap().is_empty());
     }
 
     #[test]
@@ -2368,7 +2568,7 @@ mod tests {
             "inserted lines must use CRLF: {merged:?}"
         );
         let value: Value = serde_json::from_str(&merged).unwrap();
-        assert!(value["mcp"]["sfoltire"].is_object());
+        assert!(value["mcp"]["servers"]["sfoltire"].is_object());
         assert_eq!(value["theme"], "dark");
     }
 
@@ -2564,7 +2764,15 @@ mod tests {
         let opencode =
             merge_mcp_json(Some("{}"), &exe(), Schema::OpenCode).expect("opencode merge");
         let value: Value = serde_json::from_str(&opencode).unwrap();
-        assert_eq!(value["mcp"]["sfoltire"]["cwd"], Value::String(expected));
+        assert_eq!(
+            value["mcp"]["servers"]["sfoltire"]["cwd"],
+            Value::String(expected)
+        );
+        assert_eq!(value["mcp"]["servers"]["sfoltire"]["protocol"], "legacy");
+        assert!(
+            value["mcp"]["servers"]["sfoltire"].get("enabled").is_none(),
+            "OpenCode V2 mcp.servers entries must not emit deprecated enabled field"
+        );
 
         let claude =
             merge_mcp_json(Some("{}"), &exe(), Schema::McpServers).expect("mcpServers merge");
@@ -2573,6 +2781,49 @@ mod tests {
             value["mcpServers"]["sfoltire"]["cwd"],
             Value::String(exe().parent().unwrap().to_string_lossy().into_owned())
         );
+    }
+
+    #[test]
+    fn opencode_v2_mcp_servers_fresh_merge_http_transition_and_uninstall() {
+        let http_url = "http://127.0.0.1:8083/mcp";
+        let http = Transport::Http { url: http_url };
+
+        // 1. Fresh document uses OpenCode V2 `$schema` + `mcp.servers.sfoltire`.
+        let fresh = merge_mcp_json(None, &exe(), Schema::OpenCode).unwrap();
+        let fresh_val: Value = serde_json::from_str(&fresh).unwrap();
+        assert_eq!(fresh_val["$schema"], "https://opencode.ai/config.json");
+        let entry = &fresh_val["mcp"]["servers"]["sfoltire"];
+        assert_eq!(entry["type"], "local");
+        assert_eq!(entry["protocol"], "legacy");
+        assert!(entry.get("enabled").is_none());
+
+        // 2. Existing V2 `mcp.servers` merges cleanly, transitions stdio -> http -> stdio,
+        //    sets `oauth: false` on remote, strips invalid `enabled`, and restores on uninstall.
+        let v2_existing = "{\n  \"$schema\": \"https://opencode.ai/config.json\",\n  \"mcp\": {\n    \"timeout\": { \"startup\": 30000 },\n    \"servers\": {\n      \"context7\": { \"type\": \"remote\", \"url\": \"https://mcp.context7.com/mcp\" }\n    }\n  }\n}\n";
+        let merged = merge_mcp_json(Some(v2_existing), &exe(), Schema::OpenCode).unwrap();
+        let val: Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(val["mcp"]["timeout"]["startup"], 30_000);
+        assert!(val["mcp"]["servers"]["context7"].is_object());
+        assert_eq!(val["mcp"]["servers"]["sfoltire"]["type"], "local");
+        assert_eq!(val["mcp"]["servers"]["sfoltire"]["protocol"], "legacy");
+        assert!(val["mcp"].get("sfoltire").is_none());
+
+        let as_http =
+            merge_mcp_json_with_transport(Some(&merged), &exe(), Schema::OpenCode, http).unwrap();
+        let http_val: Value = serde_json::from_str(&as_http).unwrap();
+        let remote = &http_val["mcp"]["servers"]["sfoltire"];
+        assert_eq!(remote["type"], "remote");
+        assert_eq!(remote["url"], http_url);
+        assert_eq!(remote["oauth"], false);
+        assert_eq!(remote["protocol"], "legacy");
+        assert!(remote.get("command").is_none());
+        assert!(remote.get("cwd").is_none());
+        assert!(remote.get("enabled").is_none());
+
+        let restored = remove_mcp_json(&as_http, Schema::OpenCode)
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored, v2_existing);
     }
 
     #[test]

@@ -1900,7 +1900,7 @@ function renderVersionBanner() {
   const ver = state.health?.version;
   if (!banner || !ver) return;
   const lastSeen = localStorage.getItem("last_seen_version");
-  if (lastSeen === ver) {
+  if (lastSeen === ver || state.versionBannerDismissed === ver) {
     banner.hidden = true;
     return;
   }
@@ -1948,8 +1948,16 @@ function renderVersionBanner() {
         type: "button",
         class: "sm",
         onclick: () => {
-          localStorage.setItem("last_seen_version", ver);
+          // Hide first so a storage failure (private mode, quota) never keeps
+          // the banner on screen; persistence keeps it hidden across polls.
           banner.hidden = true;
+          banner.replaceChildren();
+          state.versionBannerDismissed = ver;
+          try {
+            localStorage.setItem("last_seen_version", ver);
+          } catch (err) {
+            console.warn("version banner: could not persist dismissal", err);
+          }
         },
       },
       t("version_banner_dismiss")
@@ -2116,7 +2124,9 @@ function renderPills() {
   const health = state.health;
   const host = $("#status-pills");
   const ctxSess = activeContextSession();
-  const effMaxCtx = effectiveMaxCtx();
+  // Same denominator as the session card: the session's own max_ctx_tokens,
+  // falling back to the global upstream.max_ctx only when unset.
+  const effMaxCtx = sessionMaxCtx(ctxSess);
   const inUse = Number(ctxSess?.last_prompt_tokens || 0);
   const pillSig = {
     health,
@@ -6506,14 +6516,29 @@ async function openConnectModal() {
   );
   const openCodeJson = JSON.stringify(
     {
-      mcp: inDocker
-        ? { sfoltire: { type: "local", command: ["docker", "exec", "-i", containerName, "sfoltire", "mcp"], enabled: true } }
-        : { sfoltire: { type: "local", command: [exe, "mcp"], cwd } },
+      $schema: "https://opencode.ai/config.json",
+      mcp: {
+        servers: {
+          sfoltire: inDocker
+            ? {
+                type: "local",
+                command: ["docker", "exec", "-i", containerName, "sfoltire", "mcp"],
+                protocol: "legacy",
+              }
+            : {
+                type: "local",
+                command: [exe, "mcp"],
+                cwd,
+                protocol: "legacy",
+              },
+        },
+      },
       providers: {
         sfoltire: {
           name: "sfoltire",
           package: "@opencode/ai/providers/openai-compatible",
           settings: { baseURL: gatewayUrl },
+          discovery: { format: "openai" },
           models: { [model]: {} },
         },
       },
@@ -6552,10 +6577,29 @@ async function openConnectModal() {
     `claude mcp add --transport http --scope user sfoltire ${baseOrigin}/mcp`,
     `# Project-scoped MCP URL: ${baseOrigin}/p/${activeKb}/mcp`,
     "",
-    "# 2. Claude Code local (~/.claude/settings.json — ANTHROPIC_BASE_URL without /v1)",
+    "# 2. OpenCode V2 Streamable HTTP MCP (opencode.json -> mcp.servers.sfoltire)",
+    JSON.stringify(
+      {
+        $schema: "https://opencode.ai/config.json",
+        mcp: {
+          servers: {
+            sfoltire: {
+              type: "remote",
+              url: `${baseOrigin}/mcp`,
+              oauth: false,
+              protocol: "legacy",
+            },
+          },
+        },
+      },
+      null,
+      2
+    ),
+    "",
+    "# 3. Claude Code local (~/.claude/settings.json — ANTHROPIC_BASE_URL without /v1)",
     claudeSettingsSnippet,
     "",
-    "# 3. Codex CLI / OpenAI Responses translator (/v1/responses)",
+    "# 4. Codex CLI / OpenAI Responses translator (/v1/responses)",
     `OPENAI_BASE_URL=${baseOrigin}/v1`,
   ].join("\n");
 
@@ -6564,17 +6608,19 @@ async function openConnectModal() {
     "SFOLTIRE_UPSTREAMS='{\"openrouter\":{\"base_url\":\"https://openrouter.ai/api/v1\",\"max_ctx\":131072}}'",
     "SFOLTIRE_UPSTREAM_OPENROUTER_API_KEY=CHANGE_ME",
     "",
-    "# 2. OpenCode (opencode.json) — route cloud chat traffic through sfoltire",
+    "# 2. OpenCode V2 (opencode.json) — route cloud chat traffic through sfoltire",
     JSON.stringify(
       {
-        provider: {
+        $schema: "https://opencode.ai/config.json",
+        providers: {
           "sfoltire-openrouter": {
-            npm: "@ai-sdk/openai-compatible",
             name: "sfoltire → OpenRouter",
-            options: {
+            package: "@opencode/ai/providers/openai-compatible",
+            settings: {
               baseURL: `${baseOrigin}/u/openrouter/v1`,
               apiKey: "CHANGE_ME",
             },
+            discovery: { format: "openai" },
             models: {
               "anthropic/claude-sonnet-4": { name: "Claude Sonnet 4 (via sfoltire)" },
             },

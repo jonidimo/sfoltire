@@ -134,6 +134,19 @@ render_ready_box() { # render_ready_box MODE UPSTREAM_URL [ELAPSED_SECS]
   if [ "$mode" = "Docker Compose" ] && [ -n "${PREFLIGHT_HARNESSES:-}" ]; then
     info "open Web UI -> Connect Clients to copy ready-to-paste config for: $PREFLIGHT_HARNESSES"
   fi
+  if [ "$mode" = "native" ]; then
+    if ! port_open 127.0.0.1 8082; then
+      info "native mode does not run a Docker embedder sidecar (3-leg search is active immediately)"
+      info "install a 1024d local embedder in 1 click at ${WEB_UI} -> Settings (or installer menu [4])"
+    fi
+    if [ "$OS" = "linux" ]; then
+      info "after reboot: PostgreSQL 17 starts automatically; restart the gateway with: $BIN_DIR/sfoltire serve"
+    fi
+    case ":${PATH}:" in
+      *":${BIN_DIR}:"*) ;;
+      *) info "to run 'sfoltire' directly, add to your shell profile: export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
+    esac
+  fi
 }
 
 # -- input (works under `curl | bash`) ------------------------------------
@@ -907,9 +920,13 @@ ensure_docker_daemon() {
 }
 
 open_url() {
-  if [ "$OS" = macos ]; then open "$1" >/dev/null 2>&1 || true
-  elif have xdg-open; then xdg-open "$1" >/dev/null 2>&1 || true
-  else info "open $1 in your browser"; fi
+  if [ "$OS" = macos ]; then
+    open "$1" >/dev/null 2>&1 || true
+  elif have xdg-open && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; }; then
+    nohup xdg-open "$1" </dev/null >/dev/null 2>&1 &
+  else
+    info "open $1 in your browser"
+  fi
 }
 
 # -- PostgreSQL hints -----------------------------------------------------
@@ -977,6 +994,59 @@ ensure_env_file() {
     ( umask 077 && : >"$path" )
     info "created $path"
   fi
+}
+
+repair_native_env_defaults() { # repair_native_env_defaults ENV_FILE UPSTREAM_PORT
+  local env_file="$1" port="${2:-8080}" cur_up="" auto_up=""
+  ensure_env_file "$env_file"
+  if [ -z "$(env_value_of "$env_file" SFOLTIRE_BIND)" ]; then
+    set_env_value "$env_file" SFOLTIRE_BIND "127.0.0.1:8083" || true
+  fi
+  auto_up="http://127.0.0.1:${port}/v1"
+  cur_up="$(env_value_of "$env_file" SFOLTIRE_UPSTREAM)"
+  case "$cur_up" in
+    ""|*host.docker.internal*|*host.containers.internal*)
+      if set_env_value "$env_file" SFOLTIRE_UPSTREAM "$auto_up"; then
+        ok "SFOLTIRE_UPSTREAM=$auto_up"
+      fi
+      ;;
+  esac
+  if [ -z "$(env_value_of "$env_file" SFOLTIRE_UPSTREAM_MAX_CTX)" ]; then
+    set_env_value "$env_file" SFOLTIRE_UPSTREAM_MAX_CTX 0 || true
+  fi
+}
+
+ensure_docker_env_password() { # ensure_docker_env_password ENV_FILE -> replaces CHANGE_ME with random 24-char password
+  local env_file="$1" cur_pw="" new_pw="" cur_db="" enc_pw=""
+  [ -f "$env_file" ] || return 1
+  cur_pw="$(env_value_of "$env_file" SFOLTIRE_PG_PASSWORD)"
+  case "$cur_pw" in
+    ""|CHANGE_ME)
+      new_pw="$(generate_pg_password)" || return 1
+      set_env_value "$env_file" SFOLTIRE_PG_PASSWORD "$new_pw" || return 1
+      cur_db="$(env_value_of "$env_file" DATABASE_URL)"
+      case "$cur_db" in
+        *CHANGE_ME*)
+          enc_pw="$(urlencode_component "$new_pw")"
+          set_env_value "$env_file" DATABASE_URL "${cur_db/CHANGE_ME/$enc_pw}" || true
+          ;;
+      esac
+      ok "generated random SFOLTIRE_PG_PASSWORD in $env_file"
+      ;;
+  esac
+  return 0
+}
+
+gateway_health_db_ok() { # gateway_health_db_ok [HEALTH_URL] -> 0 when /health reports db_ok=true
+  local url="${1:-${WEB_UI}/health}" body=""
+  if have curl; then
+    body="$(curl -fsS --max-time 3 "$url" 2>/dev/null || true)"
+  elif have wget; then
+    body="$(wget -qO- -T 3 "$url" 2>/dev/null || true)"
+  else
+    return 1
+  fi
+  printf '%s' "$body" | grep -Eq '"db_ok"[[:space:]]*:[[:space:]]*true'
 }
 
 set_embed_env() { # set_embed_env FILE URL
@@ -2020,20 +2090,11 @@ install_binary() {
     fi
   fi
 
-  if [ "$run_init" -eq 1 ]; then
-    if [ "$AUTO_FLOW" -eq 1 ]; then
-      ensure_env_file "$BIN_DIR/.env"
-      local auto_up
-      choose_upstream_port || return 1
-      auto_up="http://127.0.0.1:${CHOSEN_UPSTREAM_PORT}/v1"
-      if [ -z "$(env_value_of "$BIN_DIR/.env" SFOLTIRE_BIND)" ]; then
-        set_env_value "$BIN_DIR/.env" SFOLTIRE_BIND "127.0.0.1:8083" || true
-      fi
-      if [ -z "$(env_value_of "$BIN_DIR/.env" SFOLTIRE_UPSTREAM)" ]; then
-        set_env_value "$BIN_DIR/.env" SFOLTIRE_UPSTREAM "$auto_up" || true
-        ok "SFOLTIRE_UPSTREAM=$auto_up"
-      fi
-    elif [ -n "$INPUT" ]; then
+  if [ "$AUTO_FLOW" -eq 1 ]; then
+    choose_upstream_port || return 1
+    repair_native_env_defaults "$BIN_DIR/.env" "$CHOSEN_UPSTREAM_PORT"
+  elif [ "$run_init" -eq 1 ]; then
+    if [ -n "$INPUT" ]; then
       info "running: sfoltire init (config: $BIN_DIR/.env)"
       local env_before env_after
       env_before="$(env_stamp "$BIN_DIR/.env")"
@@ -2075,7 +2136,7 @@ install_binary() {
       info "1024d local embedder can be installed in 1 click from Web UI -> Settings (or menu [4])"
     fi
     step_n 4 4 "Start gateway & verify health"
-    start_gateway
+    start_gateway || return 1
     render_ready_box "native" "$(env_value_of "$BIN_DIR/.env" SFOLTIRE_UPSTREAM)" "$((SECONDS - flow_start))"
     return 0
   fi
@@ -2096,7 +2157,7 @@ install_binary() {
     if [ "$step_no" -eq 1 ]; then
       if ! port_open 127.0.0.1 8082; then
         rc=0
-        confirm "no embedder is listening on :8082: set one up now?" || rc=$?
+        confirm "no embedder on :8082 — install via CLI now? (answer 'n' to install in 1 click from Web UI -> Settings)" || rc=$?
         case "$rc" in
           2) step_no=0; continue ;;
           0) install_embedder ;;
@@ -2136,6 +2197,7 @@ install_binary() {
 }
 
 start_gateway() {
+  local gw_pid="" i=0 health_ok=0
   if port_open 127.0.0.1 8083; then
     ok "the gateway is already listening on :8083"
     open_url "$WEB_UI"
@@ -2144,15 +2206,46 @@ start_gateway() {
   mkdir -p "$DATA_DIR"
   (
     cd "$BIN_DIR"
-    nohup "$BIN_DIR/sfoltire" serve >"$DATA_DIR/sfoltire.log" 2>&1 &
+    nohup "$BIN_DIR/sfoltire" serve </dev/null >"$DATA_DIR/sfoltire.log" 2>&1 &
     echo $! >"$DATA_DIR/sfoltire.pid"
   )
-  if wait_for_port 127.0.0.1 8083 10; then
-    ok "gateway up: $WEB_UI (log: $DATA_DIR/sfoltire.log)"
+  gw_pid="$(tr -d '[:space:]' <"$DATA_DIR/sfoltire.pid" 2>/dev/null || true)"
+  while [ "$i" -lt 15 ]; do
+    if port_open 127.0.0.1 8083; then
+      break
+    fi
+    if [ -n "$gw_pid" ] && ! kill -0 "$gw_pid" 2>/dev/null; then
+      warn "sfoltire exited before binding :8083 (log: $DATA_DIR/sfoltire.log):"
+      if [ -f "$DATA_DIR/sfoltire.log" ]; then
+        tail -n 12 "$DATA_DIR/sfoltire.log" | sed 's/^/    /'
+      fi
+      return 1
+    fi
+    i=$((i + 1))
+    sleep 1
+  done
+  if ! port_open 127.0.0.1 8083; then
+    warn "the gateway did not answer on :8083 within 15s (log: $DATA_DIR/sfoltire.log):"
+    if [ -f "$DATA_DIR/sfoltire.log" ]; then
+      tail -n 12 "$DATA_DIR/sfoltire.log" | sed 's/^/    /'
+    fi
+    return 1
+  fi
+  for i in 1 2 3 4 5 6 7 8; do
+    if gateway_health_db_ok; then
+      health_ok=1
+      break
+    fi
+    sleep 1
+  done
+  if [ "$health_ok" -eq 1 ]; then
+    ok "gateway healthy (db_ok=true): $WEB_UI (log: $DATA_DIR/sfoltire.log)"
   else
-    warn "the gateway did not answer on :8083 yet (log: $DATA_DIR/sfoltire.log)"
+    ok "gateway listening on :8083: $WEB_UI (log: $DATA_DIR/sfoltire.log)"
+    warn "health check did not confirm db_ok=true yet; verify DATABASE_URL or check $DATA_DIR/sfoltire.log"
   fi
   open_url "$WEB_UI"
+  return 0
 }
 
 CHOSEN_UPSTREAM_PORT="8080"
@@ -2236,7 +2329,9 @@ install_docker_stack() {
   else
     fetch "$RAW/.env.example" "$DATA_DIR/.env" \
       || { warn "could not download .env.example"; return 1; }
+    chmod 0600 "$DATA_DIR/.env" 2>/dev/null || true
     ok "saved $DATA_DIR/.env"
+    ensure_docker_env_password "$DATA_DIR/.env" || warn "could not rotate SFOLTIRE_PG_PASSWORD in $DATA_DIR/.env"
   fi
 
   step_n 3 4 "Configure upstream LLM"
@@ -2289,8 +2384,21 @@ install_docker_stack() {
   else
     warn "PostgreSQL is not listening on :5433 yet; check: docker compose ps"
   fi
-  if wait_for_port 127.0.0.1 8083 20; then
-    ok "sfoltire gateway listening on :8083"
+  if wait_for_port 127.0.0.1 8083 45; then
+    local dh_ok=0 dh_i=0
+    while [ "$dh_i" -lt 10 ]; do
+      if gateway_health_db_ok; then dh_ok=1; break; fi
+      dh_i=$((dh_i + 1))
+      sleep 1
+    done
+    if [ "$dh_ok" -eq 1 ]; then
+      ok "sfoltire gateway healthy (db_ok=true) on :8083"
+    else
+      ok "sfoltire gateway listening on :8083"
+      warn "health check did not confirm db_ok=true yet; check: cd $DATA_DIR && docker compose logs --tail=30 sfoltire"
+    fi
+  else
+    warn "sfoltire gateway did not answer on :8083 yet; check: cd $DATA_DIR && docker compose ps"
   fi
   render_ready_box "Docker Compose" "${chosen_upstream:-$(env_value_of "$DATA_DIR/.env" SFOLTIRE_UPSTREAM)}" "$((SECONDS - flow_start))"
   open_url "$WEB_UI"
@@ -2299,17 +2407,18 @@ install_docker_stack() {
 # -- menu 3: harnesses only ----------------------------------------------
 integrate_only() {
   step "Connect coding harnesses"
-  local bin="$BIN_DIR/sfoltire"
+  local bin="$BIN_DIR/sfoltire" bin_dir=""
   if [ ! -x "$bin" ]; then
     if have sfoltire; then bin="$(command -v sfoltire)"; else
       warn "sfoltire is not installed; run option [2] first"
       return 1
     fi
   fi
+  bin_dir="$(dirname "$bin")"
   if [ -n "$INPUT" ]; then
-    "$bin" integrate <"$INPUT"
+    ( cd "$bin_dir" && "$bin" integrate <"$INPUT" )
   else
-    "$bin" integrate --all
+    ( cd "$bin_dir" && "$bin" integrate --all )
   fi
 }
 
@@ -2541,7 +2650,7 @@ update_sfoltire() {
       ok "updated $BIN_DIR/sfoltire to $tag (.env preserved)"
       if [ -f "$BIN_DIR/.env" ] && db_ready "$BIN_DIR"; then
         info "running: sfoltire migrate"
-        ( cd "$BIN_DIR" && "$BIN_DIR/sfoltire" migrate ) || warn "sfoltire migrate did not finish"
+        ( cd "$BIN_DIR" && "$BIN_DIR/sfoltire" migrate </dev/null ) || warn "sfoltire migrate did not finish"
       fi
       if [ "$was_running" -eq 1 ]; then
         start_gateway
