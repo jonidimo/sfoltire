@@ -624,8 +624,8 @@ sudo_run() {
     "$@"
     return
   fi
-  have sudo || { warn "sudo is not available; run manually: $*"; return 1; }
-  info "running: sudo $*"
+  have sudo || { warn "sudo is not available; run manually: $*" >&2; return 1; }
+  info "running: sudo $*" >&2
   sudo "$@"
 }
 
@@ -1451,19 +1451,23 @@ sql_literal() { # sql_literal VALUE -> single-quoted SQL literal
   printf "'%s'" "$(printf '%s' "$1" | sed "s/'/''/g")"
 }
 
-pg_admin_psql() { # pg_admin_psql PORT [psql args...] (local socket, admin auth)
+pg_admin_psql() { # pg_admin_psql PORT [psql args...] (local socket, admin auth; never logs SQL/passwords to stdout)
   local port=$1
   shift
   if [ "$OS" = "linux" ]; then
-    if [ "$(id -u)" -eq 0 ]; then
-      if have runuser; then
-        runuser -u postgres -- psql -p "$port" -v ON_ERROR_STOP=1 "$@"
+    (
+      cd /tmp 2>/dev/null || cd / || true
+      if [ "$(id -u)" -eq 0 ]; then
+        if have runuser; then
+          runuser -u postgres -- psql -p "$port" -v ON_ERROR_STOP=1 "$@"
+        else
+          sudo -u postgres psql -p "$port" -v ON_ERROR_STOP=1 "$@"
+        fi
       else
+        have sudo || { warn "sudo is not available; run manually as user postgres" >&2; exit 1; }
         sudo -u postgres psql -p "$port" -v ON_ERROR_STOP=1 "$@"
       fi
-    else
-      sudo_run -u postgres psql -p "$port" -v ON_ERROR_STOP=1 "$@"
-    fi
+    )
   else
     psql -p "$port" -v ON_ERROR_STOP=1 "$@"
   fi
@@ -1472,15 +1476,18 @@ pg_admin_psql() { # pg_admin_psql PORT [psql args...] (local socket, admin auth)
 pg_admin_createdb() { # pg_admin_createdb PORT DBNAME OWNER
   local port=$1 db=$2 owner=$3
   if [ "$OS" = "linux" ]; then
-    if [ "$(id -u)" -eq 0 ]; then
-      if have runuser; then
-        runuser -u postgres -- createdb -p "$port" -O "$owner" "$db"
+    (
+      cd /tmp 2>/dev/null || cd / || true
+      if [ "$(id -u)" -eq 0 ]; then
+        if have runuser; then
+          runuser -u postgres -- createdb -p "$port" -O "$owner" "$db"
+        else
+          sudo -u postgres createdb -p "$port" -O "$owner" "$db"
+        fi
       else
-        sudo -u postgres createdb -p "$port" -O "$owner" "$db"
+        sudo_run -u postgres createdb -p "$port" -O "$owner" "$db"
       fi
-    else
-      sudo_run -u postgres createdb -p "$port" -O "$owner" "$db"
-    fi
+    )
   else
     createdb -p "$port" -O "$owner" "$db"
   fi
@@ -1560,13 +1567,13 @@ setup_native_postgres() {
   local role_now db_now ext_now=""
   role_now="$(pg_admin_psql "$port" -d postgres -Atqc "SELECT 1 FROM pg_roles WHERE rolname='sfoltire'" 2>/dev/null | trim || true)"
   if [ "$role_now" != "1" ]; then
-    pg_admin_psql "$port" -d postgres -c "CREATE ROLE sfoltire LOGIN PASSWORD $(sql_literal "$pw")" \
+    pg_admin_psql "$port" -d postgres -c "CREATE ROLE sfoltire LOGIN PASSWORD $(sql_literal "$pw")" >/dev/null \
       || { warn "could not create the sfoltire role"; return 1; }
     ok "created role sfoltire"
   elif [ "$generated_pw" -eq 1 ]; then
     # Role existed from an earlier run, while .env had no working DATABASE_URL:
     # sync the role password with the new .env credential so migrate succeeds.
-    pg_admin_psql "$port" -d postgres -c "ALTER ROLE sfoltire WITH LOGIN PASSWORD $(sql_literal "$pw")" \
+    pg_admin_psql "$port" -d postgres -c "ALTER ROLE sfoltire WITH LOGIN PASSWORD $(sql_literal "$pw")" >/dev/null \
       || { warn "could not update password for existing sfoltire role"; return 1; }
     ok "synchronized password for existing role sfoltire"
   else
@@ -2061,7 +2068,7 @@ install_binary() {
       local hrc=0
       confirm_yes "connect detected coding harnesses ($harnesses) now?" || hrc=$?
       if [ "$hrc" -eq 0 ]; then
-        "$BIN_DIR/sfoltire" integrate --all || warn "integrate did not finish"
+        ( cd "$BIN_DIR" && "$BIN_DIR/sfoltire" integrate --all ) || warn "integrate did not finish"
       fi
     fi
     if ! port_open 127.0.0.1 8082; then
@@ -2080,7 +2087,7 @@ install_binary() {
       confirm "connect detected coding harnesses (MCP + Agent Skill) now?" || rc=$?
       case "$rc" in
         2) return 0 ;;
-        0) "$BIN_DIR/sfoltire" integrate <"$INPUT" || warn "integrate did not finish" ;;
+        0) ( cd "$BIN_DIR" && "$BIN_DIR/sfoltire" integrate <"$INPUT" ) || warn "integrate did not finish" ;;
       esac
       step_no=1
       continue

@@ -350,7 +350,8 @@ STANDALONE_V1_OK="$( (
   && check "trim supports both argument and piped stdin cleanly" ok \
   || check "trim supports both argument and piped stdin cleanly" fail
 
-# setup_native_postgres runs CREATE EXTENSION via pg_admin_psql (superuser) and migrates with INPUT=""
+# setup_native_postgres runs REAL pg_admin_psql/pg_admin_createdb as non-root Linux user
+# (no stdout pollution from sudo_run, no password leaked to terminal, extensions via superuser, migrate with INPUT="")
 NATIVE_PG_LOG="$( (
   PG_MOCK_ROOT="$TMP_HOME/native-pg-test"
   BIN_DIR="$PG_MOCK_ROOT/bin"
@@ -363,12 +364,14 @@ NATIVE_PG_LOG="$( (
   INPUT=""
   have() {
     case "$1" in
-      psql) return 0 ;;
+      psql|sudo) return 0 ;;
       *) command -v "$1" >/dev/null 2>&1 ;;
     esac
   }
+  id() { [ "${1:-}" = "-u" ] && printf '1000\n' || command id "$@"; }
   pg17_pgvector_installed() { return 0; }
   port_open() { [ "${2:-}" = "5432" ]; }
+  generate_pg_password() { printf 'MockSecretPass1234567890'; }
   psql() {
     if [ "${1:-}" = "--version" ]; then
       printf 'psql (PostgreSQL) 17.4 (Debian 17.4-1)\n'
@@ -377,27 +380,97 @@ NATIVE_PG_LOG="$( (
     printf 'USER_PSQL:%s\n' "$*" >&2
     printf '1\n'
   }
-  pg_admin_psql() {
-    printf 'ADMIN_PSQL:%s\n' "$*" >&2
-    case "$*" in
-      *"pg_roles"*) printf '0\n' ;;
-      *"pg_database"*) printf '0\n' ;;
-      *"pg_available_extensions"*) printf '1\n' ;;
-    esac
+  sudo() {
+    if [ "${1:-}" = "-u" ] && [ "${2:-}" = "postgres" ]; then
+      shift 2
+      case "${1:-}" in
+        psql)
+          shift
+          case "$*" in
+            *"CREATE ROLE"*|*"ALTER ROLE"*) printf 'ADMIN_ROLE_SQL\n' >&2 ;;
+            *) printf 'ADMIN_PSQL:%s\n' "$*" >&2 ;;
+          esac
+          case "$*" in
+            *"pg_roles"*) printf '0\n' ;;
+            *"pg_database"*) printf '0\n' ;;
+            *"pg_available_extensions"*) printf '1\n' ;;
+          esac
+          return 0
+          ;;
+        createdb)
+          shift
+          printf 'ADMIN_CREATEDB:%s\n' "$*" >&2
+          return 0
+          ;;
+      esac
+    fi
     return 0
   }
-  pg_admin_createdb() {
-    printf 'ADMIN_CREATEDB:%s\n' "$*" >&2
-    return 0
-  }
-  setup_native_postgres && grep -q '^DATABASE_URL=postgres://sfoltire:.*@127\.0\.0\.1:5432/sfoltire$' "$BIN_DIR/.env" && printf 'SETUP_NATIVE_PG_OK\n'
+  setup_native_postgres && grep -q '^DATABASE_URL=postgres://sfoltire:MockSecretPass1234567890@127\.0\.0\.1:5432/sfoltire$' "$BIN_DIR/.env" && printf 'SETUP_NATIVE_PG_OK\n'
 ) 2>&1 )"
-printf '%s\n' "$NATIVE_PG_LOG" | grep -Fq "ADMIN_PSQL:5432 -d sfoltire -c CREATE EXTENSION IF NOT EXISTS vector;" \
-  && printf '%s\n' "$NATIVE_PG_LOG" | grep -Fq "ADMIN_PSQL:5432 -d template1 -c CREATE EXTENSION IF NOT EXISTS vector;" \
+printf '%s\n' "$NATIVE_PG_LOG" | grep -Fq "ADMIN_PSQL:-p 5432 -v ON_ERROR_STOP=1 -d sfoltire -c CREATE EXTENSION IF NOT EXISTS vector;" \
+  && printf '%s\n' "$NATIVE_PG_LOG" | grep -Fq "ADMIN_PSQL:-p 5432 -v ON_ERROR_STOP=1 -d template1 -c CREATE EXTENSION IF NOT EXISTS vector;" \
   && printf '%s\n' "$NATIVE_PG_LOG" | grep -Fq "MIGRATE_OK" \
   && printf '%s\n' "$NATIVE_PG_LOG" | grep -Fq "SETUP_NATIVE_PG_OK" \
-  && check "setup_native_postgres creates extensions as superuser, detects :5432 immediately, and runs migrate with empty INPUT" ok \
-  || check "setup_native_postgres creates extensions as superuser, detects :5432 immediately, and runs migrate with empty INPUT" fail
+  && ! printf '%s\n' "$NATIVE_PG_LOG" | grep -Fq "MockSecretPass1234567890" \
+  && check "setup_native_postgres creates extensions via real pg_admin_psql without stdout pollution or password leak" ok \
+  || check "setup_native_postgres creates extensions via real pg_admin_psql without stdout pollution or password leak" fail
+
+# Re-running setup_native_postgres when role + db already exist must detect role_now=1 / db_now=1 (no duplicate CREATE ROLE / createdb)
+NATIVE_PG_RERUN_LOG="$( (
+  PG_MOCK_ROOT="$TMP_HOME/native-pg-rerun"
+  BIN_DIR="$PG_MOCK_ROOT/bin"
+  DATA_DIR="$PG_MOCK_ROOT/data"
+  mkdir -p "$BIN_DIR" "$DATA_DIR"
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$BIN_DIR/sfoltire"
+  chmod +x "$BIN_DIR/sfoltire"
+  OS="linux"
+  AUTO_FLOW=1
+  INPUT=""
+  have() {
+    case "$1" in
+      psql|sudo) return 0 ;;
+      *) command -v "$1" >/dev/null 2>&1 ;;
+    esac
+  }
+  id() { [ "${1:-}" = "-u" ] && printf '1000\n' || command id "$@"; }
+  pg17_pgvector_installed() { return 0; }
+  port_open() { [ "${2:-}" = "5432" ]; }
+  psql() {
+    if [ "${1:-}" = "--version" ]; then printf 'psql (PostgreSQL) 17.4\n'; return 0; fi
+    printf '1\n'
+  }
+  sudo() {
+    if [ "${1:-}" = "-u" ] && [ "${2:-}" = "postgres" ]; then
+      shift 2
+      case "${1:-}" in
+        psql)
+          shift
+          case "$*" in
+            *"CREATE ROLE"*) printf 'DUP_CREATE_ROLE\n' >&2; return 1 ;;
+            *"ALTER ROLE"*) printf 'SYNCED_ALTER_ROLE\n' >&2; return 0 ;;
+            *"pg_roles"*) printf '1\n' ;;
+            *"pg_database"*) printf '1\n' ;;
+            *"pg_available_extensions"*) printf '1\n' ;;
+          esac
+          return 0
+          ;;
+        createdb)
+          printf 'DUP_CREATEDB\n' >&2
+          return 1
+          ;;
+      esac
+    fi
+    return 0
+  }
+  setup_native_postgres && printf 'RERUN_OK\n'
+) 2>&1 )"
+printf '%s\n' "$NATIVE_PG_RERUN_LOG" | grep -Fq "SYNCED_ALTER_ROLE" \
+  && printf '%s\n' "$NATIVE_PG_RERUN_LOG" | grep -Fq "RERUN_OK" \
+  && ! printf '%s\n' "$NATIVE_PG_RERUN_LOG" | grep -Fq "DUP_CREATE_ROLE" \
+  && ! printf '%s\n' "$NATIVE_PG_RERUN_LOG" | grep -Fq "DUP_CREATEDB" \
+  && check "setup_native_postgres re-run detects existing role/db and syncs password cleanly" ok \
+  || check "setup_native_postgres re-run detects existing role/db and syncs password cleanly" fail
 
 REC_LINUX_DOCKER="$( (
   OS="linux"; ASSET="sfoltire-linux-x86_64.tar.gz"
