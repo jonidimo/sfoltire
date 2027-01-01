@@ -244,6 +244,7 @@ function Wait-ProcessWithSpinner {
     )
     $started = Get-Date
     $lastPrinted = -1
+    try { $null = $Process.Handle } catch { }
     if ($Interactive) {
         $line = Format-SpinnerLine -Label $Label -Seconds 0
         Write-Host -NoNewline ("`r" + $line)
@@ -261,7 +262,11 @@ function Wait-ProcessWithSpinner {
             }
         }
     }
+    # Windows PowerShell 5.1 (.NET 4.8): after WaitForExit(ms) returns true,
+    # force the full parameterless WaitForExit and Refresh before reading
+    # ExitCode; otherwise ExitCode can still be null -> bogus -1.
     $null = $Process.WaitForExit()
+    $Process.Refresh()
     $exitCode = Resolve-NativeExitCode -ExitCode $Process.ExitCode
     $elapsed = [int]((Get-Date) - $started).TotalSeconds
     if ($Interactive) {
@@ -274,6 +279,117 @@ function Wait-ProcessWithSpinner {
         Write-Warn "$Label failed (exit $exitCode, $($elapsed)s)"
     }
     return $exitCode
+}
+
+function Get-ProcessOutputTail {
+    param(
+        [string]$Path,
+        [int]$MaxLines = 20,
+        [int]$MaxChars = 4000
+    )
+    if (-not $Path -or -not [System.IO.File]::Exists($Path)) { return '' }
+    try {
+        $text = [System.IO.File]::ReadAllText($Path)
+    } catch {
+        return ''
+    }
+    if (-not $text) { return '' }
+    $lines = @($text -split "`r?`n")
+    if ($lines.Count -gt $MaxLines) {
+        $lines = @($lines[($lines.Count - $MaxLines)..($lines.Count - 1)])
+    }
+    $tail = ($lines -join "`n").Trim()
+    if ($tail.Length -gt $MaxChars) {
+        $tail = $tail.Substring($tail.Length - $MaxChars)
+    }
+    return $tail
+}
+
+function Write-ProcessFailureTail {
+    param(
+        [string]$Label,
+        [string]$StdOutTail = '',
+        [string]$StdErrTail = ''
+    )
+    if ($StdErrTail) {
+        Write-Warn "$Label stderr tail:"
+        foreach ($line in @($StdErrTail -split "`n")) { Write-Warn "  $line" }
+    }
+    if ($StdOutTail) {
+        Write-Warn "$Label stdout tail:"
+        foreach ($line in @($StdOutTail -split "`n")) { Write-Warn "  $line" }
+    }
+}
+
+# Launch a process with ProcessStartInfo (UseShellExecute=false,
+# CreateNoWindow=true), cache Handle immediately (PS 5.1 ExitCode bug),
+# redirect stdout/stderr to temp files (no pipes, no console collision),
+# drive Wait-ProcessWithSpinner, and print output tails on nonzero exit.
+function Invoke-TrackedProcess {
+    param(
+        [string]$FilePath,
+        [string]$Arguments = '',
+        [string]$WorkingDirectory = '',
+        [string]$Label,
+        [int]$PollMilliseconds = 250,
+        [bool]$Interactive = (Test-InteractiveHost)
+    )
+    $tempRoot = $env:TEMP
+    if (-not $tempRoot) { $tempRoot = [System.IO.Path]::GetTempPath() }
+    $outFile = Join-Path $tempRoot ("sfoltire-proc-" + [guid]::NewGuid().ToString('N') + '.out.log')
+    $errFile = Join-Path $tempRoot ("sfoltire-proc-" + [guid]::NewGuid().ToString('N') + '.err.log')
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $comspec = $env:ComSpec
+        if (-not $comspec -and $env:SystemRoot) {
+            $candidate = Join-Path $env:SystemRoot 'cmd.exe'
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $comspec = $candidate }
+        }
+        if ($comspec) {
+            $inner = '"' + $FilePath + '"'
+            if ($Arguments) { $inner += ' ' + $Arguments }
+            $psi.FileName = $comspec
+            $psi.Arguments = '/d /s /c "' + $inner + ' > "' + $outFile + '" 2> "' + $errFile + '""'
+        } else {
+            # POSIX shell fallback so portable pwsh tests can exercise this path.
+            $sq = { param([string]$Text) "'" + $Text.Replace("'", "'\''") + "'" }
+            $inner = (& $sq $FilePath)
+            if ($Arguments) { $inner += ' ' + $Arguments }
+            $shellCommand = $inner + ' > ' + (& $sq $outFile) + ' 2> ' + (& $sq $errFile)
+            $psi.FileName = '/bin/sh'
+            if ($psi.PSObject.Properties['ArgumentList']) {
+                [void]$psi.ArgumentList.Add('-c')
+                [void]$psi.ArgumentList.Add($shellCommand)
+            } else {
+                $psi.Arguments = '-c ' + (& $sq $shellCommand)
+            }
+        }
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        if ($WorkingDirectory) { $psi.WorkingDirectory = $WorkingDirectory }
+        $process = [System.Diagnostics.Process]::Start($psi)
+        if (-not $process) { throw "could not start $FilePath" }
+        try {
+            $null = $process.Handle
+            $exitCode = Wait-ProcessWithSpinner -Process $process -Label $Label -PollMilliseconds $PollMilliseconds -Interactive $Interactive
+        } finally {
+            $process.Dispose()
+        }
+        $exitCode = Resolve-NativeExitCode -ExitCode $exitCode
+        $outTail = Get-ProcessOutputTail -Path $outFile
+        $errTail = Get-ProcessOutputTail -Path $errFile
+        if ($exitCode -ne 0) {
+            Write-ProcessFailureTail -Label $Label -StdOutTail $outTail -StdErrTail $errTail
+        }
+        return [pscustomobject]@{
+            ExitCode = $exitCode
+            StdOutTail = $outTail
+            StdErrTail = $errTail
+        }
+    } finally {
+        Remove-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Format-MigrateExitWarning {
@@ -1599,15 +1715,15 @@ function Expand-ZipFast {
         [string]$DestDir,
         [string]$Label = ''
     )
-    if (-not $Label) { $Label = "extracting $(Split-Path -Leaf $ZipPath)" }
+    if (-not $Label) { $Label = (Split-Path -Leaf $ZipPath) }
     New-Item -ItemType Directory -Path $DestDir -Force | Out-Null
     $tarExe = Get-TarExePath
     if ($tarExe) {
         $tarArgs = Get-TarExtractArguments -ZipPath $ZipPath -DestDir $DestDir
         $argLine = ($tarArgs | ForEach-Object { Format-NativeArgument -Value "$_" }) -join ' '
         try {
-            $tarProcess = Start-Process -FilePath $tarExe -ArgumentList $argLine -PassThru -NoNewWindow
-            $tarExitCode = Wait-ProcessWithSpinner -Process $tarProcess -Label $Label
+            $tarResult = Invoke-TrackedProcess -FilePath $tarExe -Arguments $argLine -Label "extracting $Label"
+            $tarExitCode = Resolve-NativeExitCode -ExitCode $tarResult.ExitCode
             if ($tarExitCode -eq 0) { return $true }
             Write-Warn "tar.exe exited with $tarExitCode; falling back to Expand-Archive"
         } catch {
@@ -1616,7 +1732,7 @@ function Expand-ZipFast {
     } else {
         Write-Info "tar.exe not found; using Expand-Archive (slower)"
     }
-    Write-Info "extracting with Expand-Archive: $Label"
+    Write-Info "extracting $Label with Expand-Archive (this may take 1-2 minutes with no progress bar)..."
     Expand-Archive -Path $ZipPath -DestinationPath $DestDir -Force
     Write-Ok "extracted $Label (Expand-Archive)"
     return $false
@@ -1781,7 +1897,7 @@ function Install-Binary {
         if (-not (Stop-RunningInstalledBinaries)) {
             throw "sfoltire is still running from $InstallDir; close it (tray Quit) and re-run"
         }
-        $null = Expand-ZipFast -ZipPath (Join-Path $tmp $asset) -DestDir $tmp -Label "extracting $asset"
+        $null = Expand-ZipFast -ZipPath (Join-Path $tmp $asset) -DestDir $tmp -Label $asset
         New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
         foreach ($name in @('sfoltire.exe', 'sfoltire-tray.exe', '.env.example', 'README.md')) {
             $source = Join-Path $tmp $name
@@ -2249,7 +2365,7 @@ function Install-LlamaCppZip {
             Remove-Item -Path $zip -Force -ErrorAction SilentlyContinue
             throw
         }
-        $null = Expand-ZipFast -ZipPath $zip -DestDir $dest -Label "extracting $($asset.name)"
+        $null = Expand-ZipFast -ZipPath $zip -DestDir $dest -Label $asset.name
         Remove-Item -Path $zip -Force -ErrorAction SilentlyContinue
         $exe = Get-ChildItem -Path $dest -Filter 'llama-server.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
         if (-not $exe) { throw 'llama-server.exe was not found after extracting the archive' }
@@ -2753,7 +2869,7 @@ function Install-ReleaseBinaries {
         if (-not (Stop-RunningInstalledBinaries)) {
             throw "sfoltire is still running from $InstallDir; close it (tray Quit) and re-run"
         }
-        $null = Expand-ZipFast -ZipPath (Join-Path $tmp $asset) -DestDir $tmp -Label "extracting $asset"
+        $null = Expand-ZipFast -ZipPath (Join-Path $tmp $asset) -DestDir $tmp -Label $asset
         New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
         foreach ($name in @('sfoltire.exe', 'sfoltire-tray.exe', 'README.md')) {
             $source = Join-Path $tmp $name
@@ -2771,7 +2887,7 @@ function Install-ReleaseBinaries {
         # own release workflow; a later Expand-Archive of PostgreSQL merges
         # around it because the EDB zip ships no vector.dll).
         New-Item -ItemType Directory -Path $PgRoot -Force | Out-Null
-        $null = Expand-ZipFast -ZipPath (Join-Path $tmp $PgVectorAsset) -DestDir $PgRoot -Label "extracting $PgVectorAsset"
+        $null = Expand-ZipFast -ZipPath (Join-Path $tmp $PgVectorAsset) -DestDir $PgRoot -Label $PgVectorAsset
     } finally {
         Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -2890,8 +3006,8 @@ function Initialize-PgCluster {
         [System.IO.File]::WriteAllText($pwFile, $Password, (New-Object System.Text.UTF8Encoding($false)))
         $initArgs = (Get-InitDbArguments -DataDirPath $DataDirPath -PwFilePath $pwFile -User $User |
             ForEach-Object { Format-NativeArgument -Value "$_" }) -join ' '
-        $initdbProcess = Start-Process -FilePath $InitDbExe -ArgumentList $initArgs -PassThru -NoNewWindow
-        $initExitCode = Wait-ProcessWithSpinner -Process $initdbProcess -Label 'initializing PostgreSQL 17 cluster'
+        $initResult = Invoke-TrackedProcess -FilePath $InitDbExe -Arguments $initArgs -Label 'initializing PostgreSQL 17 cluster'
+        $initExitCode = Resolve-NativeExitCode -ExitCode $initResult.ExitCode
         if ($initExitCode -ne 0) {
             if (Test-Path -LiteralPath $DataDirPath) {
                 Remove-Item -Path $DataDirPath -Recurse -Force -ErrorAction SilentlyContinue
@@ -3062,21 +3178,20 @@ function Invoke-MigrateStep {
             Reason = "sfoltire.exe not found at $GatewayExePath"
         }
     }
-    $outFile = Join-Path $env:TEMP ("sfoltire-migrate-" + [guid]::NewGuid().ToString('N') + '.out.log')
-    $errFile = Join-Path $env:TEMP ("sfoltire-migrate-" + [guid]::NewGuid().ToString('N') + '.err.log')
     try {
-        $process = Start-Process -FilePath $GatewayExePath -ArgumentList @('migrate') `
-            -WorkingDirectory $WorkingDirectory -NoNewWindow -PassThru `
-            -RedirectStandardOutput $outFile -RedirectStandardError $errFile
-        $exitCode = Wait-ProcessWithSpinner -Process $process -Label $Label
-        $exitCode = Resolve-NativeExitCode -ExitCode $exitCode
+        $result = Invoke-TrackedProcess -FilePath $GatewayExePath -Arguments 'migrate' -WorkingDirectory $WorkingDirectory -Label $Label
+        $exitCode = Resolve-NativeExitCode -ExitCode $result.ExitCode
         return [pscustomobject]@{
             Ok = ($exitCode -eq 0)
             ExitCode = $exitCode
             Reason = if ($exitCode -eq 0) { '' } else { Format-MigrateExitWarning -ExitCode $exitCode }
         }
-    } finally {
-        Remove-Item -Path $outFile, $errFile -Force -ErrorAction SilentlyContinue
+    } catch {
+        return [pscustomobject]@{
+            Ok = $false
+            ExitCode = -1
+            Reason = "could not run sfoltire migrate: $($_.Exception.Message)"
+        }
     }
 }
 
@@ -3156,7 +3271,7 @@ function Install-NativeStack {
             Assert-Sha256Digest -File $partFile -Expected $PgZipSha256 -Label $PgZipName
             Move-Item -LiteralPath $partFile -Destination $cacheFile -Force
         }
-        $null = Expand-ZipFast -ZipPath $cacheFile -DestDir $InstallDir -Label "extracting PostgreSQL $PgMinor ($PgZipName)"
+        $null = Expand-ZipFast -ZipPath $cacheFile -DestDir $InstallDir -Label "PostgreSQL $PgMinor"
     }
     $pgBin = Join-Path $PgRoot 'bin'
     $initdb = Join-Path $pgBin 'initdb.exe'
@@ -3456,7 +3571,7 @@ function Update-Sfoltire {
             if (-not (Stop-RunningInstalledBinaries)) {
                 throw "sfoltire is still running from $InstallDir; close it (tray Quit) and re-run"
             }
-            $null = Expand-ZipFast -ZipPath (Join-Path $tmp $asset) -DestDir $tmp -Label "extracting $asset"
+            $null = Expand-ZipFast -ZipPath (Join-Path $tmp $asset) -DestDir $tmp -Label $asset
             New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
             foreach ($name in @('sfoltire.exe', 'sfoltire-tray.exe', 'README.md')) {
                 $source = Join-Path $tmp $name
@@ -3465,7 +3580,7 @@ function Update-Sfoltire {
                 }
             }
             if ($includePgVector) {
-                $null = Expand-ZipFast -ZipPath (Join-Path $tmp $PgVectorAsset) -DestDir $PgRoot -Label "extracting $PgVectorAsset"
+                $null = Expand-ZipFast -ZipPath (Join-Path $tmp $PgVectorAsset) -DestDir $PgRoot -Label $PgVectorAsset
                 Write-Ok "updated pgvector in $PgRoot"
             }
         } finally {

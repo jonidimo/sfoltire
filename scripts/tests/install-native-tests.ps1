@@ -695,13 +695,57 @@ try {
     $fallbackZip = Join-Path $zipRoot 'sample.zip'
     Compress-Archive -Path "$zipStage/*" -DestinationPath $fallbackZip -Force
     $origGetTarExe = (Get-Command Get-TarExePath).ScriptBlock
+    $origWriteInfoZip = (Get-Command Write-Info).ScriptBlock
+    $origWriteOkZip = (Get-Command Write-Ok).ScriptBlock
+    $origWriteWarnZip = (Get-Command Write-Warn).ScriptBlock
     try {
+        $script:ZipInfo = @()
+        $script:ZipOk = @()
+        $script:ZipWarn = @()
+        function Write-Info { param([string]$Text) $script:ZipInfo += $Text }
+        function Write-Ok { param([string]$Text) $script:ZipOk += $Text }
+        function Write-Warn { param([string]$Text) $script:ZipWarn += $Text }
         function Get-TarExePath { return $null }
-        $zipUsedTar = Expand-ZipFast -ZipPath $fallbackZip -DestDir $zipDest -Label 'fallback test'
+        $zipUsedTar = Expand-ZipFast -ZipPath $fallbackZip -DestDir $zipDest -Label 'sfoltire-windows-x86_64.zip'
         Check 'Expand-ZipFast: falls back to Expand-Archive when tar.exe is missing' `
             ((-not $zipUsedTar) -and (Test-Path (Join-Path $zipDest 'sample.txt')))
+        $zipInfoText = (@($script:ZipInfo) -join "`n")
+        Check 'Expand-ZipFast: Expand-Archive fallback prints no-progress notice and clean label' `
+            (($zipInfoText -match 'this may take 1-2 minutes with no progress bar') -and
+                ($zipInfoText -notmatch 'extracting with Expand-Archive: extracting') -and
+                (@($script:ZipOk) -match '^extracted sfoltire-windows-x86_64\.zip \(Expand-Archive\)$'))
+
+        # Real tar extraction through ProcessStartInfo (no duplicate "extracting").
+        $tarForTest = & $origGetTarExe
+        if (-not $tarForTest) {
+            $tarCmdTest = Get-Command 'tar' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($tarCmdTest) { $tarForTest = [string]$tarCmdTest.Source }
+        }
+        if ($tarForTest) {
+            $tarArchive = Join-Path $zipRoot 'tar-sample.zip'
+            & $tarForTest -cf $tarArchive -C $zipStage 'sample.txt' *> $null
+            Check 'Expand-ZipFast: real tar archive created for test' (Test-Path $tarArchive)
+            $tarDest = Join-Path $zipRoot 'tar-dest'
+            $script:ZipInfo = @()
+            $script:ZipOk = @()
+            $script:ZipWarn = @()
+            function Get-TarExePath { param() return $script:TarForTestPath }
+            $script:TarForTestPath = $tarForTest
+            $tarUsed = Expand-ZipFast -ZipPath $tarArchive -DestDir $tarDest -Label 'sfoltire-windows-x86_64.zip'
+            $tarText = ((@($script:ZipInfo) + @($script:ZipOk) + @($script:ZipWarn)) -join "`n")
+            Check 'Expand-ZipFast: real tar extraction succeeds with exact exit 0 and clean label' `
+                ($tarUsed -and (Test-Path (Join-Path $tarDest 'sample.txt')))
+            Check 'Expand-ZipFast: tar output has no duplicate "extracted extracting"' `
+                (($tarText -match 'sfoltire-windows-x86_64\.zip') -and
+                    ($tarText -notmatch 'extract(?:ing|ed)\s+extracting'))
+        } else {
+            Check 'Expand-ZipFast: real tar extraction (tar unavailable on host)' $false
+        }
     } finally {
         Set-Item -Path Function:Get-TarExePath -Value $origGetTarExe
+        Set-Item -Path Function:Write-Info -Value $origWriteInfoZip
+        Set-Item -Path Function:Write-Ok -Value $origWriteOkZip
+        Set-Item -Path Function:Write-Warn -Value $origWriteWarnZip
     }
 
     # Pinned PG17 detection: skip download/extract only when both binaries are
@@ -733,12 +777,30 @@ try {
         $hostExe = (Get-Process -Id $PID).Path
         $spinProc0 = Start-Process -FilePath $hostExe -ArgumentList @('-NoProfile', '-Command', 'exit 0') -PassThru -NoNewWindow
         $spinCode0 = Wait-ProcessWithSpinner -Process $spinProc0 -Label 'spinner ok' -Interactive $false
-        Check 'Wait-ProcessWithSpinner: exit 0 returns 0 and prints [ok] <label> (Xs)' `
-            (($spinCode0 -is [int]) -and ($spinCode0 -eq 0) -and (@($script:SpinOk) -match '^spinner ok \([0-9]+s\)$'))
-        $spinProc5 = Start-Process -FilePath $hostExe -ArgumentList @('-NoProfile', '-Command', 'exit 5') -PassThru -NoNewWindow
-        $spinCode5 = Wait-ProcessWithSpinner -Process $spinProc5 -Label 'spinner fail' -Interactive $false
-        Check 'Wait-ProcessWithSpinner: nonzero exit is captured as non-empty int' `
-            (($spinCode5 -is [int]) -and ($spinCode5 -eq 5))
+        Check 'Wait-ProcessWithSpinner: exit 0 returns exact int 0 (never null/-1) and prints [ok] <label> (Xs)' `
+            (($spinCode0 -is [int]) -and ($spinCode0 -eq 0) -and ($spinCode0 -ne -1) -and
+                (@($script:SpinOk) -match '^spinner ok \([0-9]+s\)$'))
+        $spinProc7 = Start-Process -FilePath $hostExe -ArgumentList @('-NoProfile', '-Command', 'exit 7') -PassThru -NoNewWindow
+        $spinCode7 = Wait-ProcessWithSpinner -Process $spinProc7 -Label 'spinner fail' -Interactive $false
+        Check 'Wait-ProcessWithSpinner: nonzero exit is captured as exact int 7 (never null/-1)' `
+            (($spinCode7 -is [int]) -and ($spinCode7 -eq 7) -and ($spinCode7 -ne -1))
+
+        $okArgs = (Format-NativeArgument -Value '-NoProfile') + ' ' + (Format-NativeArgument -Value '-Command') + ' ' + (Format-NativeArgument -Value 'exit 0')
+        $trackedOk = Invoke-TrackedProcess -FilePath $hostExe -Arguments $okArgs -Label 'tracked ok' -Interactive $false
+        Check 'Invoke-TrackedProcess: exit 0 returns exact int 0 (ProcessStartInfo + temp-file redirect)' `
+            (($trackedOk.ExitCode -is [int]) -and ($trackedOk.ExitCode -eq 0) -and ($trackedOk.ExitCode -ne -1))
+        $errChild = Join-Path $tmpRoot 'fail-stderr.ps1'
+        Set-Content -Path $errChild -Encoding ASCII -Value @(
+            "[Console]::Error.WriteLine('sfoltire-captured-stderr-boom')"
+            'exit 7'
+        )
+        $failArgs = (Format-NativeArgument -Value '-NoProfile') + ' ' + (Format-NativeArgument -Value '-File') + ' ' + (Format-NativeArgument -Value $errChild)
+        $script:SpinWarn = @()
+        $trackedFail = Invoke-TrackedProcess -FilePath $hostExe -Arguments $failArgs -Label 'tracked fail' -Interactive $false
+        Check 'Invoke-TrackedProcess: exact exit 7 and captured stderr tail is surfaced' `
+            (($trackedFail.ExitCode -is [int]) -and ($trackedFail.ExitCode -eq 7) -and ($trackedFail.ExitCode -ne -1) -and
+                ($trackedFail.StdErrTail -match 'sfoltire-captured-stderr-boom') -and
+                (@($script:SpinWarn) -match 'sfoltire-captured-stderr-boom'))
     } finally {
         Set-Item -Path Function:Write-Ok -Value $origWriteOkSpin
         Set-Item -Path Function:Write-Warn -Value $origWriteWarnSpin

@@ -112,10 +112,32 @@ try {
     $hostExe = (Get-Process -Id $PID).Path
     $spinProc0 = Start-Process -FilePath $hostExe -ArgumentList @('-NoProfile', '-Command', 'exit 0') -PassThru -NoNewWindow
     $spinCode0 = Wait-ProcessWithSpinner -Process $spinProc0 -Label 'spin ok' -Interactive $false
-    Check 'Wait-ProcessWithSpinner: exit 0 returns 0' (($spinCode0 -is [int]) -and ($spinCode0 -eq 0))
+    Check 'Wait-ProcessWithSpinner: exit 0 returns exact int 0 (never null/-1)' (($spinCode0 -is [int]) -and ($spinCode0 -eq 0) -and ($spinCode0 -ne -1))
     $spinProc5 = Start-Process -FilePath $hostExe -ArgumentList @('-NoProfile', '-Command', 'exit 5') -PassThru -NoNewWindow
     $spinCode5 = Wait-ProcessWithSpinner -Process $spinProc5 -Label 'spin fail' -Interactive $false
-    Check 'Wait-ProcessWithSpinner: nonzero exit is captured' (($spinCode5 -is [int]) -and ($spinCode5 -eq 5))
+    Check 'Wait-ProcessWithSpinner: nonzero exit is captured as exact int 5 (never null/-1)' (($spinCode5 -is [int]) -and ($spinCode5 -eq 5) -and ($spinCode5 -ne -1))
+
+    $origWriteWarnTrack = (Get-Command Write-Warn).ScriptBlock
+    try {
+        $script:UnTrackedWarn = @()
+        function Write-Warn { param([string]$Text) $script:UnTrackedWarn += $Text }
+        $okArgs = (Format-NativeArgument -Value '-NoProfile') + ' ' + (Format-NativeArgument -Value '-Command') + ' ' + (Format-NativeArgument -Value 'exit 0')
+        $trackedOk = Invoke-TrackedProcess -FilePath $hostExe -Arguments $okArgs -Label 'tracked ok' -Interactive $false
+        Check 'Invoke-TrackedProcess: exit 0 returns exact int 0' (($trackedOk.ExitCode -is [int]) -and ($trackedOk.ExitCode -eq 0) -and ($trackedOk.ExitCode -ne -1))
+        $failChild = Join-Path $tmpRoot 'fail-stderr.ps1'
+        Set-Content -Path $failChild -Encoding ASCII -Value @(
+            "[Console]::Error.WriteLine('sfoltire-uninstall-stderr-boom')"
+            'exit 7'
+        )
+        $failArgs = (Format-NativeArgument -Value '-NoProfile') + ' ' + (Format-NativeArgument -Value '-File') + ' ' + (Format-NativeArgument -Value $failChild)
+        $trackedFail = Invoke-TrackedProcess -FilePath $hostExe -Arguments $failArgs -Label 'tracked fail' -Interactive $false
+        Check 'Invoke-TrackedProcess: exact exit 7 and captured stderr tail is surfaced' `
+            (($trackedFail.ExitCode -is [int]) -and ($trackedFail.ExitCode -eq 7) -and ($trackedFail.ExitCode -ne -1) -and
+                ($trackedFail.StdErrTail -match 'sfoltire-uninstall-stderr-boom') -and
+                (@($script:UnTrackedWarn) -match 'sfoltire-uninstall-stderr-boom'))
+    } finally {
+        Set-Item -Path Function:Write-Warn -Value $origWriteWarnTrack
+    }
     $safeTree = Join-Path $paths.DataDir 'delete-me'
     $safeNested = Join-Path $safeTree 'nested'
     New-Item -ItemType Directory -Path $safeNested -Force | Out-Null

@@ -309,6 +309,7 @@ function Wait-ProcessWithSpinner {
     )
     $started = Get-Date
     $lastPrinted = -1
+    try { $null = $Process.Handle } catch { }
     if ($Interactive) {
         $line = Format-SpinnerLine -Label $Label -Seconds 0
         Write-Host -NoNewline ("`r" + $line)
@@ -326,7 +327,11 @@ function Wait-ProcessWithSpinner {
             }
         }
     }
+    # Windows PowerShell 5.1 (.NET 4.8): after WaitForExit(ms) returns true,
+    # force the full parameterless WaitForExit and Refresh before reading
+    # ExitCode; otherwise ExitCode can still be null -> bogus -1.
     $null = $Process.WaitForExit()
+    $Process.Refresh()
     $exitCode = Resolve-NativeExitCode -ExitCode $Process.ExitCode
     $elapsed = [int]((Get-Date) - $started).TotalSeconds
     if ($Interactive) {
@@ -339,6 +344,117 @@ function Wait-ProcessWithSpinner {
         Write-Warn "$Label failed (exit $exitCode, $($elapsed)s)"
     }
     return $exitCode
+}
+
+function Get-ProcessOutputTail {
+    param(
+        [string]$Path,
+        [int]$MaxLines = 20,
+        [int]$MaxChars = 4000
+    )
+    if (-not $Path -or -not [System.IO.File]::Exists($Path)) { return '' }
+    try {
+        $text = [System.IO.File]::ReadAllText($Path)
+    } catch {
+        return ''
+    }
+    if (-not $text) { return '' }
+    $lines = @($text -split "`r?`n")
+    if ($lines.Count -gt $MaxLines) {
+        $lines = @($lines[($lines.Count - $MaxLines)..($lines.Count - 1)])
+    }
+    $tail = ($lines -join "`n").Trim()
+    if ($tail.Length -gt $MaxChars) {
+        $tail = $tail.Substring($tail.Length - $MaxChars)
+    }
+    return $tail
+}
+
+function Write-ProcessFailureTail {
+    param(
+        [string]$Label,
+        [string]$StdOutTail = '',
+        [string]$StdErrTail = ''
+    )
+    if ($StdErrTail) {
+        Write-Warn "$Label stderr tail:"
+        foreach ($line in @($StdErrTail -split "`n")) { Write-Warn "  $line" }
+    }
+    if ($StdOutTail) {
+        Write-Warn "$Label stdout tail:"
+        foreach ($line in @($StdOutTail -split "`n")) { Write-Warn "  $line" }
+    }
+}
+
+# Launch a process with ProcessStartInfo (UseShellExecute=false,
+# CreateNoWindow=true), cache Handle immediately (PS 5.1 ExitCode bug),
+# redirect stdout/stderr to temp files (no pipes, no console collision),
+# drive Wait-ProcessWithSpinner, and print output tails on nonzero exit.
+function Invoke-TrackedProcess {
+    param(
+        [string]$FilePath,
+        [string]$Arguments = '',
+        [string]$WorkingDirectory = '',
+        [string]$Label,
+        [int]$PollMilliseconds = 250,
+        [bool]$Interactive = $false
+    )
+    $tempRoot = $env:TEMP
+    if (-not $tempRoot) { $tempRoot = [System.IO.Path]::GetTempPath() }
+    $outFile = Join-Path $tempRoot ("sfoltire-proc-" + [guid]::NewGuid().ToString('N') + '.out.log')
+    $errFile = Join-Path $tempRoot ("sfoltire-proc-" + [guid]::NewGuid().ToString('N') + '.err.log')
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $comspec = $env:ComSpec
+        if (-not $comspec -and $env:SystemRoot) {
+            $candidate = Join-Path $env:SystemRoot 'cmd.exe'
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $comspec = $candidate }
+        }
+        if ($comspec) {
+            $inner = '"' + $FilePath + '"'
+            if ($Arguments) { $inner += ' ' + $Arguments }
+            $psi.FileName = $comspec
+            $psi.Arguments = '/d /s /c "' + $inner + ' > "' + $outFile + '" 2> "' + $errFile + '""'
+        } else {
+            # POSIX shell fallback so portable pwsh tests can exercise this path.
+            $sq = { param([string]$Text) "'" + $Text.Replace("'", "'\''") + "'" }
+            $inner = (& $sq $FilePath)
+            if ($Arguments) { $inner += ' ' + $Arguments }
+            $shellCommand = $inner + ' > ' + (& $sq $outFile) + ' 2> ' + (& $sq $errFile)
+            $psi.FileName = '/bin/sh'
+            if ($psi.PSObject.Properties['ArgumentList']) {
+                [void]$psi.ArgumentList.Add('-c')
+                [void]$psi.ArgumentList.Add($shellCommand)
+            } else {
+                $psi.Arguments = '-c ' + (& $sq $shellCommand)
+            }
+        }
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        if ($WorkingDirectory) { $psi.WorkingDirectory = $WorkingDirectory }
+        $process = [System.Diagnostics.Process]::Start($psi)
+        if (-not $process) { throw "could not start $FilePath" }
+        try {
+            $null = $process.Handle
+            $exitCode = Wait-ProcessWithSpinner -Process $process -Label $Label -PollMilliseconds $PollMilliseconds -Interactive $Interactive
+        } finally {
+            $process.Dispose()
+        }
+        $exitCode = Resolve-NativeExitCode -ExitCode $exitCode
+        $outTail = Get-ProcessOutputTail -Path $outFile
+        $errTail = Get-ProcessOutputTail -Path $errFile
+        if ($exitCode -ne 0) {
+            Write-ProcessFailureTail -Label $Label -StdOutTail $outTail -StdErrTail $errTail
+        }
+        return [pscustomobject]@{
+            ExitCode = $exitCode
+            StdOutTail = $outTail
+            StdErrTail = $errTail
+        }
+    } finally {
+        Remove-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # Run a daemonizing native command (pg_ctl stop) with stdout/stderr
@@ -582,8 +698,8 @@ function Remove-Tree {
     if ($cmdPath) {
         try {
             $arguments = Get-RmdirArguments -Path $Path
-            $process = Start-Process -FilePath $cmdPath -ArgumentList $arguments -PassThru -WindowStyle Hidden
-            $exitCode = Wait-ProcessWithSpinner -Process $process -Label "deleted $Path" -Interactive (Test-UninstallInteractive)
+            $result = Invoke-TrackedProcess -FilePath $cmdPath -Arguments $arguments -Label "deleted $Path" -Interactive (Test-UninstallInteractive)
+            $exitCode = Resolve-NativeExitCode -ExitCode $result.ExitCode
             if (($exitCode -eq 0) -and (-not (Test-Path $Path))) {
                 $fastDeleted = $true
             } else {
