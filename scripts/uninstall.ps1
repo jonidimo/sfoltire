@@ -134,6 +134,28 @@ function Resolve-UninstallPaths {
     }
 }
 
+# Keep the matching .env alongside pgdata when the install dir is removed:
+# reinstalling over kept pgdata needs the original DATABASE_URL password.
+# Returns the preserved path when there is an .env to keep (or one already in
+# the data dir), otherwise $null.
+function Save-EnvToDataDir {
+    param(
+        [string]$EnvPath,
+        [string]$DataDirPath
+    )
+    $dest = Join-Path $DataDirPath '.env'
+    if (-not [System.IO.File]::Exists($EnvPath)) {
+        if ([System.IO.File]::Exists($dest)) { return $dest }
+        return $null
+    }
+    $srcFull = [System.IO.Path]::GetFullPath($EnvPath)
+    $destFull = [System.IO.Path]::GetFullPath($dest)
+    if ($srcFull -eq $destFull) { return $dest }
+    New-Item -ItemType Directory -Path $DataDirPath -Force | Out-Null
+    Copy-Item -LiteralPath $EnvPath -Destination $dest -Force
+    return $dest
+}
+
 # The user PATH without the given entries: trimmed, de-duplicated, order kept.
 function Get-UserPathWithout {
     param(
@@ -263,6 +285,62 @@ function Format-NativeArgument {
     return $builder.ToString()
 }
 
+function Resolve-NativeExitCode {
+    param([object]$ExitCode)
+    if ($null -eq $ExitCode) { return -1 }
+    $text = "$ExitCode".Trim()
+    if ($text -eq '') { return -1 }
+    $parsed = 0
+    if ([int]::TryParse($text, [ref]$parsed)) { return $parsed }
+    return -1
+}
+
+function Format-SpinnerLine {
+    param([string]$Label, [int]$Seconds)
+    return "  --  ${Label}... / ${Seconds}s"
+}
+
+function Wait-ProcessWithSpinner {
+    param(
+        [System.Diagnostics.Process]$Process,
+        [string]$Label,
+        [int]$PollMilliseconds = 250,
+        [bool]$Interactive = $false
+    )
+    $started = Get-Date
+    $lastPrinted = -1
+    if ($Interactive) {
+        $line = Format-SpinnerLine -Label $Label -Seconds 0
+        Write-Host -NoNewline ("`r" + $line)
+        $lastPrinted = 0
+    } else {
+        Write-Info "$Label..."
+    }
+    while (-not $Process.WaitForExit($PollMilliseconds)) {
+        if ($Interactive) {
+            $elapsed = [int]((Get-Date) - $started).TotalSeconds
+            if ($elapsed -ne $lastPrinted) {
+                $line = Format-SpinnerLine -Label $Label -Seconds $elapsed
+                Write-Host -NoNewline ("`r" + $line)
+                $lastPrinted = $elapsed
+            }
+        }
+    }
+    $null = $Process.WaitForExit()
+    $exitCode = Resolve-NativeExitCode -ExitCode $Process.ExitCode
+    $elapsed = [int]((Get-Date) - $started).TotalSeconds
+    if ($Interactive) {
+        $width = [Math]::Max(80, (Format-SpinnerLine -Label $Label -Seconds $elapsed).Length + 2)
+        Write-Host -NoNewline ("`r" + (' ' * $width) + "`r")
+    }
+    if ($exitCode -eq 0) {
+        Write-Ok "$Label ($($elapsed)s)"
+    } else {
+        Write-Warn "$Label failed (exit $exitCode, $($elapsed)s)"
+    }
+    return $exitCode
+}
+
 # Run a daemonizing native command (pg_ctl stop) with stdout/stderr
 # redirected to temp disk files via cmd.exe, never pipes, so no detached
 # process can inherit an open pipe handle and block the caller waiting for
@@ -334,22 +412,130 @@ function Wait-ProcessesGone {
     return $false
 }
 
-# Stop only a llama-server started from the exact command recorded in
-# embedder.json. A user's own llama-server (any other path) is never touched.
+function Get-ArgumentValue {
+    param([string[]]$Arguments, [string]$Name)
+    if ($null -eq $Arguments) { return $null }
+    for ($i = 0; $i -lt $Arguments.Count; $i++) {
+        $arg = "$($Arguments[$i])"
+        if ($arg -ieq $Name) {
+            if (($i + 1) -lt $Arguments.Count) { return "$($Arguments[$i + 1])" }
+            return $null
+        }
+        if ($arg -imatch ("^" + [regex]::Escape($Name) + "=(.+)$")) {
+            return $Matches[1]
+        }
+    }
+    return $null
+}
+
+function Get-PathFileName {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return '' }
+    $normalized = $Path.Replace('/', '\')
+    $index = $normalized.LastIndexOf('\')
+    if ($index -lt 0) { return $normalized }
+    return $normalized.Substring($index + 1)
+}
+
+# A managed embedder process must match the exact configured executable path
+# AND carry the configured --port (and configured model filename when known)
+# on its command line. This prevents stopping an unrelated Ollama/LLM
+# llama-server that happens to share the binary name.
+function Test-EmbedderProcessMatch {
+    param(
+        [string]$ExpectedCommand,
+        [string]$ExecutablePath,
+        [string]$CommandLine,
+        [int]$Port,
+        [string]$Model = ''
+    )
+    if ([string]::IsNullOrWhiteSpace($ExpectedCommand)) { return $false }
+    if ([string]::IsNullOrWhiteSpace($ExecutablePath)) { return $false }
+    if (-not $ExecutablePath.Equals($ExpectedCommand, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+    if ($Port -le 0) { return $false }
+    if ([string]::IsNullOrWhiteSpace($CommandLine)) { return $false }
+    $portPattern = '(?i)--port(?:\s+|=)"?' + [regex]::Escape("$Port") + '"?(\s|$)'
+    if ($CommandLine -notmatch $portPattern) { return $false }
+    if (-not [string]::IsNullOrWhiteSpace($Model)) {
+        $modelName = Get-PathFileName -Path $Model
+        if ($modelName) {
+            if ($CommandLine.IndexOf($modelName, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { return $false }
+        }
+    }
+    return $true
+}
+
+function Get-ProcessCommandLine {
+    param([int]$ProcessId)
+    try {
+        $cim = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $ProcessId" -ErrorAction Stop
+        if ($cim) { return [string]$cim.CommandLine }
+    } catch {
+        try {
+            $wmi = Get-WmiObject -Class Win32_Process -Filter "ProcessId = $ProcessId" -ErrorAction Stop
+            if ($wmi) { return [string]$wmi.CommandLine }
+        } catch {
+            return $null
+        }
+    }
+    return $null
+}
+
+# Stop only a llama-server started from the command + port recorded in
+# embedder.json. Any other llama-server (including Ollama's bundled one) is
+# never touched. Reports honestly whether a process was stopped vs none running.
 function Stop-ManagedEmbedder {
     param([string]$EmbedderJson)
     if (-not (Test-Path $EmbedderJson)) { return }
-    $command = $null
+    $parsed = $null
     try {
         $parsed = Get-Content -Path $EmbedderJson -Raw | ConvertFrom-Json
-        $command = $parsed.command
     } catch {
         Write-Warn "could not read $EmbedderJson; leaving any llama-server alone"
         return
     }
+    $command = $null
+    if ($parsed) { $command = $parsed.command }
     if (-not $command) { return }
-    Stop-InstalledProcess -Name 'llama-server' -ExePath $command | Out-Null
-    Write-Ok "stopped tray-managed embedder ($command), if it was running"
+    $arguments = @()
+    if ($parsed.args) { $arguments = @($parsed.args | ForEach-Object { "$_" }) }
+    $port = 0
+    if ($parsed.port) {
+        $null = [int]::TryParse("$($parsed.port)", [ref]$port)
+    }
+    if ($port -le 0) {
+        $argPort = Get-ArgumentValue -Arguments $arguments -Name '--port'
+        if ($argPort) { $null = [int]::TryParse($argPort, [ref]$port) }
+    }
+    $model = Get-ArgumentValue -Arguments $arguments -Name '--model'
+    if ($port -le 0) {
+        Write-Warn "could not determine embedder port from $EmbedderJson; leaving any llama-server alone"
+        return
+    }
+    $stoppedCount = 0
+    $matchedCount = 0
+    foreach ($process in @(Get-Process -Name 'llama-server' -ErrorAction SilentlyContinue)) {
+        $exePath = $null
+        try { $exePath = $process.Path } catch { $exePath = $null }
+        $cmdLine = Get-ProcessCommandLine -ProcessId $process.Id
+        if (-not (Test-EmbedderProcessMatch -ExpectedCommand $command -ExecutablePath $exePath -CommandLine $cmdLine -Port $port -Model "$model")) {
+            continue
+        }
+        $matchedCount++
+        try {
+            Stop-Process -Id $process.Id -Force -ErrorAction Stop
+            $stoppedCount++
+        } catch {
+            Write-Warn "could not stop tray-managed embedder pid $($process.Id): $($_.Exception.Message)"
+        }
+    }
+    if ($stoppedCount -gt 0) {
+        Write-Ok "stopped tray-managed embedder ($command, port $port)"
+    } elseif ($matchedCount -gt 0) {
+        Write-Warn "could not stop tray-managed embedder ($command, port $port)"
+    } else {
+        Write-Info "tray-managed embedder not running ($command, port $port)"
+    }
 }
 
 # --- uninstall steps ---------------------------------------------------------
@@ -366,6 +552,11 @@ function Remove-UserPathEntry {
     Write-Ok "removed $Dir from the user PATH"
 }
 
+function Get-RmdirArguments {
+    param([string]$Path)
+    return '/c rmdir /s /q "' + $Path + '"'
+}
+
 function Remove-Tree {
     param([string]$Path, [string]$Label)
     if (-not (Test-Path $Path)) {
@@ -376,11 +567,41 @@ function Remove-Tree {
         Write-Warn "refusing to delete $Path (outside the sfoltire directories)"
         return
     }
-    try {
-        Remove-Item -Path $Path -Recurse -Force -ErrorAction Stop
-        Write-Ok "deleted $Label ($Path)"
-    } catch {
-        Write-Warn "could not delete $Path`: $($_.Exception.Message)"
+    Write-Info "deleting $Path..."
+    $started = Get-Date
+    $cmdPath = $null
+    if ($env:SystemRoot) {
+        $candidate = Join-Path (Join-Path $env:SystemRoot 'System32') 'cmd.exe'
+        if (Test-Path $candidate) { $cmdPath = $candidate }
+    }
+    if (-not $cmdPath) {
+        $cmdCommand = Get-Command 'cmd.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($cmdCommand) { $cmdPath = $cmdCommand.Source }
+    }
+    $fastDeleted = $false
+    if ($cmdPath) {
+        try {
+            $arguments = Get-RmdirArguments -Path $Path
+            $process = Start-Process -FilePath $cmdPath -ArgumentList $arguments -PassThru -WindowStyle Hidden
+            $exitCode = Wait-ProcessWithSpinner -Process $process -Label "deleted $Path" -Interactive (Test-UninstallInteractive)
+            if (($exitCode -eq 0) -and (-not (Test-Path $Path))) {
+                $fastDeleted = $true
+            } else {
+                Write-Warn "fast delete exited with $exitCode; falling back to Remove-Item for $Path"
+            }
+        } catch {
+            Write-Warn "fast delete could not run for $Path`: $($_.Exception.Message); falling back to Remove-Item"
+        }
+    }
+    if (-not $fastDeleted) {
+        try {
+            Write-Info "removing $Path with Remove-Item (this can take a while)..."
+            Remove-Item -Path $Path -Recurse -Force -ErrorAction Stop
+            $elapsed = [int]((Get-Date) - $started).TotalSeconds
+            Write-Ok "deleted $Path ($($elapsed)s)"
+        } catch {
+            Write-Warn "could not delete $Path`: $($_.Exception.Message)"
+        }
     }
 }
 
@@ -554,6 +775,12 @@ function Invoke-Uninstall {
     Remove-UserPathEntry -Dir $paths.InstallDir
 
     # 6) Install directory (binaries, portable pgsql, launchers, embedder.json).
+    #    Before removing it, preserve the matching .env with the kept user data
+    #    (pgdata) so reinstall keeps the DATABASE_URL password in sync.
+    $preservedEnv = Save-EnvToDataDir -EnvPath (Join-Path $paths.InstallDir '.env') -DataDirPath $paths.DataDir
+    if ($preservedEnv) {
+        Write-Info "preserving matching .env with user data: $preservedEnv"
+    }
     #    Removing sfoltire itself defaults to Yes, like the gate above.
     $deleteInstall = (Test-EveryDeleteConfirmed)
     if (-not $deleteInstall -and (Test-UninstallInteractive)) {
@@ -580,9 +807,22 @@ function Invoke-Uninstall {
         $deleteData = ($answer -match '^(y|yes)$')
     }
     if ($deleteData) {
+        if (Test-Path $paths.PgDataDir) {
+            Remove-Tree -Path $paths.PgDataDir -Label 'pgdata'
+        }
         Remove-Tree -Path $paths.DataDir -Label 'user data directory'
+        if ($deleteInstall -eq $false) {
+            $installEnv = Join-Path $paths.InstallDir '.env'
+            if ((Test-SafeDeletePath -Path $installEnv) -and [System.IO.File]::Exists($installEnv)) {
+                Remove-Item -LiteralPath $installEnv -Force -ErrorAction SilentlyContinue
+            }
+        }
+        Write-Info 'deleted user data including .env (pgdata, logs, DATABASE_URL)'
     } else {
         Write-Info "kept user data: $($paths.DataDir) (re-run with -Purge to remove it)"
+        if ($preservedEnv -and [System.IO.File]::Exists($preservedEnv)) {
+            Write-Ok "kept matching .env with pgdata: $preservedEnv (DATABASE_URL preserved)"
+        }
     }
 
     # 9) External tools OUR installer installed (recorded at install time):

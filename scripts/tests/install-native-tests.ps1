@@ -413,6 +413,7 @@ try {
     $origInvokeInit3 = (Get-Command Invoke-Init).ScriptBlock
     $origTestDbReady3 = (Get-Command Test-DatabaseReady).ScriptBlock
     $origInvokeNativeNoPipe3 = (Get-Command Invoke-NativeNoPipe).ScriptBlock
+    $origInvokeMigrate3 = (Get-Command Invoke-MigrateStep).ScriptBlock
     try {
         $InstallDir = Join-Path $opt3Root 'install'
         New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
@@ -442,7 +443,11 @@ try {
         function Add-UserPath { param([string]$Dir) }
         function Install-Shortcuts { }
         function Test-DatabaseReady { return $true }
-        function Invoke-NativeNoPipe { param([string]$FilePath, [string[]]$Arguments) if ($Arguments -contains 'migrate') { $script:MigrateCalled = $true }; return 0 }
+        function Invoke-MigrateStep {
+            param([string]$GatewayExePath, [string]$WorkingDirectory, [string]$Label = 'sfoltire migrate')
+            $script:MigrateCalled = $true
+            return [pscustomobject]@{ Ok = $true; ExitCode = 0; Reason = '' }
+        }
         function Invoke-Init { $script:InvokeInitCalled = $true; return $false }
         function Read-Confirm { param([string]$Prompt, [string]$Default = 'n') return 'n' }
 
@@ -461,6 +466,7 @@ try {
         Set-Item -Path Function:Invoke-Init -Value $origInvokeInit3
         Set-Item -Path Function:Test-DatabaseReady -Value $origTestDbReady3
         Set-Item -Path Function:Invoke-NativeNoPipe -Value $origInvokeNativeNoPipe3
+        Set-Item -Path Function:Invoke-MigrateStep -Value $origInvokeMigrate3
     }
 
     # Low disk-space (< 2 GB = 2048 MB) & RAM (< 8 GB = 8192 MB) preflight checks.
@@ -523,6 +529,37 @@ try {
     $rotatedAgain = Set-DockerEnvPassword -EnvPath $dkEnv
     Check 'Set-DockerEnvPassword: preserves an already-configured password' `
         ((-not $rotatedAgain) -and ((Get-EnvValue -Path $dkEnv -Key 'SFOLTIRE_PG_PASSWORD') -eq $rotPw))
+
+    # Ollama-bundled llama-server must never be selected as the standalone embedder.
+    Check 'Test-IsOllamaBundledLlamaServer: rejects Ollama bundled path (case-insensitive)' `
+        ((Test-IsOllamaBundledLlamaServer -Path 'C:\Users\x\AppData\Local\Programs\OLLAMA\Lib\Ollama\llama-server.exe') -and
+            (Test-IsOllamaBundledLlamaServer -Path 'C:/Account/x/Programs/Ollama/lib/ollama/llama-server.exe'))
+    Check 'Test-IsOllamaBundledLlamaServer: accepts standalone llama-server path' `
+        (-not (Test-IsOllamaBundledLlamaServer -Path 'C:\sfoltire\llama\llama-server.exe'))
+    $origLocalAppDataLlama = $env:LOCALAPPDATA
+    $origInstallDirOllama = $InstallDir
+    $origPathEnvLlama = $env:PATH
+    try {
+        $ollamaAppData = Join-Path $tmpRoot 'ollama-appdata'
+        $ollamaExeDir = Join-Path $ollamaAppData 'Programs\Ollama\lib\ollama'
+        New-Item -ItemType Directory -Path $ollamaExeDir -Force | Out-Null
+        Set-Content -Path (Join-Path $ollamaExeDir 'llama-server.exe') -Value 'ollama-llama' -Encoding ASCII
+        $env:LOCALAPPDATA = $ollamaAppData
+        $env:PATH = ''
+        $InstallDir = Join-Path $ollamaAppData 'Programs\sfoltire'
+        $foundOllama = Get-LlamaServer
+        Check 'Get-LlamaServer: skips Ollama bundled llama-server' ($null -eq $foundOllama)
+        $standaloneDir = Join-Path $InstallDir 'llama'
+        New-Item -ItemType Directory -Path $standaloneDir -Force | Out-Null
+        $standaloneExe = Join-Path $standaloneDir 'llama-server.exe'
+        Set-Content -Path $standaloneExe -Value 'standalone-llama' -Encoding ASCII
+        $foundStandalone = Get-LlamaServer
+        Check 'Get-LlamaServer: picks standalone llama-server when present' ($foundStandalone -eq $standaloneExe)
+    } finally {
+        $env:LOCALAPPDATA = $origLocalAppDataLlama
+        $env:PATH = $origPathEnvLlama
+        $InstallDir = $origInstallDirOllama
+    }
 
     # Positive end-to-end `Install-LlamaCppZip` SHA-256 `digest` verification & extraction.
     $llamaOkRoot = Join-Path $tmpRoot 'llama-digest-ok'
@@ -644,6 +681,135 @@ try {
         Set-Item -Path Function:Get-CurlExePath -Value $origCurlPath
         Set-Item -Path Function:Invoke-CurlDownload -Value $origCurlInvoke
     }
+
+    # Fast tar.exe extraction wiring + Expand-Archive fallback.
+    $tarArgs = @(Get-TarExtractArguments -ZipPath 'C:\a b\pg.zip' -DestDir 'C:\a b\dest')
+    Check 'Get-TarExtractArguments: -xf <zip> -C <dest>' `
+        (($tarArgs.Count -eq 4) -and ($tarArgs[0] -eq '-xf') -and ($tarArgs[1] -eq 'C:\a b\pg.zip') -and
+            ($tarArgs[2] -eq '-C') -and ($tarArgs[3] -eq 'C:\a b\dest'))
+    $zipRoot = Join-Path $tmpRoot 'zip-fallback'
+    $zipStage = Join-Path $zipRoot 'stage'
+    $zipDest = Join-Path $zipRoot 'dest'
+    New-Item -ItemType Directory -Path $zipStage -Force | Out-Null
+    Set-Content -Path (Join-Path $zipStage 'sample.txt') -Value 'zip-fallback-ok' -Encoding ASCII
+    $fallbackZip = Join-Path $zipRoot 'sample.zip'
+    Compress-Archive -Path "$zipStage/*" -DestinationPath $fallbackZip -Force
+    $origGetTarExe = (Get-Command Get-TarExePath).ScriptBlock
+    try {
+        function Get-TarExePath { return $null }
+        $zipUsedTar = Expand-ZipFast -ZipPath $fallbackZip -DestDir $zipDest -Label 'fallback test'
+        Check 'Expand-ZipFast: falls back to Expand-Archive when tar.exe is missing' `
+            ((-not $zipUsedTar) -and (Test-Path (Join-Path $zipDest 'sample.txt')))
+    } finally {
+        Set-Item -Path Function:Get-TarExePath -Value $origGetTarExe
+    }
+
+    # Pinned PG17 detection: skip download/extract only when both binaries are
+    # already installed at the pinned 17.12 minor version.
+    Check 'Test-PgVersionText: matches pinned PostgreSQL 17.12' `
+        (Test-PgVersionText -VersionText 'postgres (PostgreSQL) 17.12' -ExpectedVersion '17.12')
+    Check 'Resolve-PgInstallAction: skip when both binaries exist at pinned version' `
+        ((Resolve-PgInstallAction -PgCtlExists $true -PostgresExists $true `
+                -VersionText 'pg_ctl (PostgreSQL) 17.12' -ExpectedVersion '17.12') -eq 'skip')
+    Check 'Resolve-PgInstallAction: different minor version reinstalls' `
+        ((Resolve-PgInstallAction -PgCtlExists $true -PostgresExists $true `
+                -VersionText 'postgres (PostgreSQL) 17.11' -ExpectedVersion '17.12') -eq 'install')
+    Check 'Resolve-PgInstallAction: missing postgres.exe reinstalls' `
+        ((Resolve-PgInstallAction -PgCtlExists $true -PostgresExists $false `
+                -VersionText 'postgres (PostgreSQL) 17.12' -ExpectedVersion '17.12') -eq 'install')
+
+    # Spinner formatting + exit-code capture (including non-empty numeric code).
+    Check 'Format-SpinnerLine: exact single-line spinner format' `
+        ((Format-SpinnerLine -Label 'extracting PostgreSQL 17' -Seconds 12) -eq '  --  extracting PostgreSQL 17... / 12s')
+    $origWriteOkSpin = (Get-Command Write-Ok).ScriptBlock
+    $origWriteWarnSpin = (Get-Command Write-Warn).ScriptBlock
+    $origWriteInfoSpin = (Get-Command Write-Info).ScriptBlock
+    try {
+        $script:SpinOk = @()
+        $script:SpinWarn = @()
+        function Write-Ok { param([string]$Text) $script:SpinOk += $Text }
+        function Write-Warn { param([string]$Text) $script:SpinWarn += $Text }
+        function Write-Info { param([string]$Text) }
+        $hostExe = (Get-Process -Id $PID).Path
+        $spinProc0 = Start-Process -FilePath $hostExe -ArgumentList @('-NoProfile', '-Command', 'exit 0') -PassThru -NoNewWindow
+        $spinCode0 = Wait-ProcessWithSpinner -Process $spinProc0 -Label 'spinner ok' -Interactive $false
+        Check 'Wait-ProcessWithSpinner: exit 0 returns 0 and prints [ok] <label> (Xs)' `
+            (($spinCode0 -is [int]) -and ($spinCode0 -eq 0) -and (@($script:SpinOk) -match '^spinner ok \([0-9]+s\)$'))
+        $spinProc5 = Start-Process -FilePath $hostExe -ArgumentList @('-NoProfile', '-Command', 'exit 5') -PassThru -NoNewWindow
+        $spinCode5 = Wait-ProcessWithSpinner -Process $spinProc5 -Label 'spinner fail' -Interactive $false
+        Check 'Wait-ProcessWithSpinner: nonzero exit is captured as non-empty int' `
+            (($spinCode5 -is [int]) -and ($spinCode5 -eq 5))
+    } finally {
+        Set-Item -Path Function:Write-Ok -Value $origWriteOkSpin
+        Set-Item -Path Function:Write-Warn -Value $origWriteWarnSpin
+        Set-Item -Path Function:Write-Info -Value $origWriteInfoSpin
+    }
+
+    # Honest extension failure: psql exit 2 (password auth failed) or any other
+    # nonzero exit must never print [ok] extensions ensured.
+    $extRoot = Join-Path $tmpRoot 'pg-ext-fail'
+    New-Item -ItemType Directory -Path (Join-Path $extRoot 'bin') -Force | Out-Null
+    Set-Content -Path (Join-Path $extRoot 'bin\psql.exe') -Value 'stub' -Encoding ASCII
+    $origPgRootTest = $PgRoot
+    $origInvokeQuietTest = (Get-Command Invoke-NativeQuiet).ScriptBlock
+    $origWriteOkExt = (Get-Command Write-Ok).ScriptBlock
+    $origWriteWarnExt = (Get-Command Write-Warn).ScriptBlock
+    $origWriteInfoExt = (Get-Command Write-Info).ScriptBlock
+    try {
+        $PgRoot = $extRoot
+        $script:ExtOk = @()
+        $script:ExtWarn = @()
+        $script:QuietExit = 2
+        function Invoke-NativeQuiet { param([scriptblock]$Command) return $script:QuietExit }
+        function Write-Ok { param([string]$Text) $script:ExtOk += $Text }
+        function Write-Warn { param([string]$Text) $script:ExtWarn += $Text }
+        function Write-Info { param([string]$Text) }
+        $extAuth = Ensure-PgDatabaseAndExtensions -ExistingUrl 'postgres://sfoltire:bad@127.0.0.1:5433/sfoltire'
+        Check 'Ensure-PgDatabaseAndExtensions: exit 2 flags auth failure and no [ok] extensions' `
+            ((-not $extAuth.Ok) -and $extAuth.AuthFailed -and ($extAuth.ExitCode -eq 2) -and
+                (-not (@($script:ExtOk) -match 'extensions ensured')))
+        $script:ExtOk = @()
+        $script:QuietExit = 1
+        $extOther = Ensure-PgDatabaseAndExtensions -ExistingUrl 'postgres://sfoltire:bad@127.0.0.1:5433/sfoltire'
+        Check 'Ensure-PgDatabaseAndExtensions: non-auth failure prints no [ok] extensions' `
+            ((-not $extOther.Ok) -and (-not $extOther.AuthFailed) -and
+                (-not (@($script:ExtOk) -match 'extensions ensured')))
+    } finally {
+        $PgRoot = $origPgRootTest
+        Set-Item -Path Function:Invoke-NativeQuiet -Value $origInvokeQuietTest
+        Set-Item -Path Function:Write-Ok -Value $origWriteOkExt
+        Set-Item -Path Function:Write-Warn -Value $origWriteWarnExt
+        Set-Item -Path Function:Write-Info -Value $origWriteInfoExt
+    }
+
+    # Migrate exit-code capture + Setup incomplete box (never Ready on failure).
+    $warnNull = Format-MigrateExitWarning -ExitCode $null
+    Check 'Format-MigrateExitWarning: null exit code renders as -1, never blank' `
+        (($warnNull -match 'exited with -1;') -and ($warnNull -notmatch 'with\s*;'))
+    Check 'Format-MigrateExitWarning: keeps numeric exit code' `
+        ((Format-MigrateExitWarning -ExitCode 3) -match 'exited with 3;')
+    Check 'Resolve-NativeExitCode: empty/null becomes non-empty -1' `
+        (((Resolve-NativeExitCode -ExitCode $null) -eq -1) -and
+            ((Resolve-NativeExitCode -ExitCode '') -eq -1) -and
+            ((Resolve-NativeExitCode -ExitCode 7) -eq 7))
+    $missingMigrate = Invoke-MigrateStep -GatewayExePath (Join-Path $tmpRoot 'missing-sfoltire.exe') -WorkingDirectory $tmpRoot
+    Check 'Invoke-MigrateStep: missing binary fails honestly with non-empty exit code' `
+        ((-not $missingMigrate.Ok) -and ($missingMigrate.ExitCode -eq -1) -and ($missingMigrate.Reason.Length -gt 0))
+    $incompleteBox = Format-SetupIncompleteBox -Reason 'sfoltire migrate failed (exit 3)' -LogDir (Join-Path $tmpRoot 'logs')
+    Check 'Format-SetupIncompleteBox: shows Setup incomplete, logs and retry hint' `
+        (($incompleteBox -match 'Setup incomplete') -and ($incompleteBox -match 'postgres\.log') -and
+            ($incompleteBox -match 'sfoltire\.log') -and ($incompleteBox -match 'How to retry'))
+    Check 'Resolve-SetupStatus: migrate failure => incomplete (no Ready)' `
+        ((Resolve-SetupStatus -Failures @('sfoltire migrate failed (exit 3)') -DbOk $true) -eq 'incomplete')
+    Check 'Resolve-SetupStatus: health db.ok false => incomplete (no Ready)' `
+        ((Resolve-SetupStatus -Failures @('health check did not confirm db.ok within 8s') -DbOk $false) -eq 'incomplete')
+    Check 'Resolve-SetupStatus: clean + db.ok => ready' `
+        ((Resolve-SetupStatus -Failures @() -DbOk $true) -eq 'ready')
+    $nativeFlowText = (Get-Command Install-NativeStack).ScriptBlock.ToString()
+    Check 'Install-NativeStack: incomplete box gates Ready banner' `
+        (($nativeFlowText.IndexOf('Resolve-SetupStatus') -ge 0) -and
+            ($nativeFlowText.IndexOf('Format-SetupIncompleteBox') -ge 0) -and
+            ($nativeFlowText.IndexOf('Resolve-SetupStatus') -lt $nativeFlowText.IndexOf("Format-ReadyBox -Mode 'Full Native'")))
 
     # Auto-flow embedder matches the Web UI `harrier-q4` preset.
     $autoPreset = Get-AutoEmbedderPreset

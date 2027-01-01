@@ -83,6 +83,101 @@ try {
     Set-Content -Path (Join-Path $cData 'docker-compose.yml') -Encoding ASCII -Value "services:`n  sfoltire:`n"
     Check 'Find-SfoltireComposeFile: prefers DataDir\docker-compose.yml over CWD' (
         (Find-SfoltireComposeFile -DataRoot $cData -WorkingDir $cSfoltireCwd) -eq (Join-Path $cData 'docker-compose.yml'))
+
+    # .env preservation alongside kept pgdata during uninstall.
+    $keepInstall = Join-Path $tmpRoot 'uninstall-keep-install'
+    $keptDataDir = Join-Path $tmpRoot 'uninstall-keep-data'
+    New-Item -ItemType Directory -Path $keepInstall, (Join-Path $keptDataDir 'pgdata') -Force | Out-Null
+    $envContent = "DATABASE_URL=postgres://sfoltire:pw@127.0.0.1:5433/sfoltire`nSFOLTIRE_TEST=1"
+    Set-Content -Path (Join-Path $keepInstall '.env') -Value $envContent -Encoding ASCII
+    $savedEnv = Save-EnvToDataDir -EnvPath (Join-Path $keepInstall '.env') -DataDirPath $keptDataDir
+    Check 'Save-EnvToDataDir: copies matching .env alongside kept pgdata' (
+        ($savedEnv -eq (Join-Path $keptDataDir '.env')) -and
+        (Test-Path (Join-Path $keptDataDir '.env')) -and
+        (((Get-Content -Raw -Path (Join-Path $keptDataDir '.env')).Trim()) -eq $envContent.Trim()))
+    $untouchedData = Join-Path $tmpRoot 'uninstall-untouched-data'
+    New-Item -ItemType Directory -Path (Join-Path $untouchedData 'pgdata') -Force | Out-Null
+    Set-Content -Path (Join-Path $untouchedData '.env') -Value 'DATABASE_URL=postgres://kept:pw@127.0.0.1:5433/sfoltire' -Encoding ASCII
+    $keptEnv = Save-EnvToDataDir -EnvPath (Join-Path $tmpRoot 'no-such-install\.env') -DataDirPath $untouchedData
+    Check 'Save-EnvToDataDir: keeps existing data-dir .env untouched when install .env is gone' (
+        ($keptEnv -eq (Join-Path $untouchedData '.env')) -and
+        ((Get-Content -Raw -Path (Join-Path $untouchedData '.env')) -match 'kept:pw'))
+
+    # Fast delete command line + spinner helpers.
+    $rmdirArgs = Get-RmdirArguments -Path 'C:\Users\x\Programs\sfoltire'
+    Check 'Get-RmdirArguments: cmd.exe /c rmdir /s /q "<path>"' (
+        $rmdirArgs -eq '/c rmdir /s /q "C:\Users\x\Programs\sfoltire"')
+    Check 'Format-SpinnerLine: exact single-line spinner format' (
+        (Format-SpinnerLine -Label 'deleting C:\x' -Seconds 12) -eq '  --  deleting C:\x... / 12s')
+    $hostExe = (Get-Process -Id $PID).Path
+    $spinProc0 = Start-Process -FilePath $hostExe -ArgumentList @('-NoProfile', '-Command', 'exit 0') -PassThru -NoNewWindow
+    $spinCode0 = Wait-ProcessWithSpinner -Process $spinProc0 -Label 'spin ok' -Interactive $false
+    Check 'Wait-ProcessWithSpinner: exit 0 returns 0' (($spinCode0 -is [int]) -and ($spinCode0 -eq 0))
+    $spinProc5 = Start-Process -FilePath $hostExe -ArgumentList @('-NoProfile', '-Command', 'exit 5') -PassThru -NoNewWindow
+    $spinCode5 = Wait-ProcessWithSpinner -Process $spinProc5 -Label 'spin fail' -Interactive $false
+    Check 'Wait-ProcessWithSpinner: nonzero exit is captured' (($spinCode5 -is [int]) -and ($spinCode5 -eq 5))
+    $safeTree = Join-Path $paths.DataDir 'delete-me'
+    $safeNested = Join-Path $safeTree 'nested'
+    New-Item -ItemType Directory -Path $safeNested -Force | Out-Null
+    Set-Content -Path (Join-Path $safeNested 'file.txt') -Value 'x' -Encoding ASCII
+    Remove-Tree -Path $safeTree -Label 'test tree'
+    Check 'Remove-Tree: deletes safe directory (fast rmdir or fallback)' (-not (Test-Path $safeTree))
+    $outsideTree = Join-Path $tmpRoot 'someone-else'
+    New-Item -ItemType Directory -Path $outsideTree -Force | Out-Null
+    Set-Content -Path (Join-Path $outsideTree 'keep.txt') -Value 'keep' -Encoding ASCII
+    Remove-Tree -Path $outsideTree -Label 'outside tree'
+    Check 'Remove-Tree: refuses path outside sfoltire roots' (Test-Path (Join-Path $outsideTree 'keep.txt'))
+
+    # Managed embedder safety: never kill a llama-server lacking the configured
+    # --port/model, even if it shares the configured executable path.
+    Check 'Get-ArgumentValue: extracts --port and --model from embedder args' (
+        ((Get-ArgumentValue -Arguments @('--model', 'C:\models\harrier.gguf', '--port', '8082') -Name '--port') -eq '8082') -and
+        ((Get-ArgumentValue -Arguments @('--model', 'C:\models\harrier.gguf', '--port', '8082') -Name '--model') -eq 'C:\models\harrier.gguf'))
+    Check 'Test-EmbedderProcessMatch: matches configured command + --port + model' (
+        Test-EmbedderProcessMatch -ExpectedCommand 'C:\sfoltire\llama\llama-server.exe' `
+            -ExecutablePath 'C:\sfoltire\llama\llama-server.exe' `
+            -CommandLine '"C:\sfoltire\llama\llama-server.exe" --model "C:\models\harrier.gguf" --host 127.0.0.1 --port 8082 --embeddings' `
+            -Port 8082 -Model 'C:\models\harrier.gguf')
+    Check 'Test-EmbedderProcessMatch: refuses llama-server lacking --port' (
+        -not (Test-EmbedderProcessMatch -ExpectedCommand 'C:\sfoltire\llama\llama-server.exe' `
+                -ExecutablePath 'C:\sfoltire\llama\llama-server.exe' `
+                -CommandLine '"C:\sfoltire\llama\llama-server.exe" --model "C:\models\harrier.gguf" --host 127.0.0.1 --port 11434' `
+                -Port 8082 -Model 'C:\models\harrier.gguf'))
+    Check 'Test-EmbedderProcessMatch: refuses Ollama bundled path even with matching port' (
+        -not (Test-EmbedderProcessMatch -ExpectedCommand 'C:\sfoltire\llama\llama-server.exe' `
+                -ExecutablePath 'C:\Users\x\AppData\Local\Programs\Ollama\lib\ollama\llama-server.exe' `
+                -CommandLine '"C:\Users\x\AppData\Local\Programs\Ollama\lib\ollama\llama-server.exe" --model "C:\models\harrier.gguf" --port 8082' `
+                -Port 8082 -Model 'C:\models\harrier.gguf'))
+    Check 'Test-EmbedderProcessMatch: refuses wrong model with matching port' (
+        -not (Test-EmbedderProcessMatch -ExpectedCommand 'C:\sfoltire\llama\llama-server.exe' `
+                -ExecutablePath 'C:\sfoltire\llama\llama-server.exe' `
+                -CommandLine '"C:\sfoltire\llama\llama-server.exe" --model "C:\models\other.gguf" --port 8082' `
+                -Port 8082 -Model 'C:\models\harrier.gguf'))
+
+    $embJson = Join-Path $tmpRoot 'embedder.json'
+    Set-Content -Path $embJson -Encoding ASCII -Value '{"command":"C:\\sfoltire\\llama\\llama-server.exe","args":["--model","C:\\models\\harrier.gguf","--host","127.0.0.1","--port","8082","--embeddings"],"port":8082}'
+    $origGetProcessCmdLine = (Get-Command Get-ProcessCommandLine).ScriptBlock
+    try {
+        $script:StoppedIds = @()
+        $script:ProcPath = 'C:\sfoltire\llama\llama-server.exe'
+        $script:ProcCmdLine = '"C:\sfoltire\llama\llama-server.exe" --model C:\models\harrier.gguf --port 11434'
+        function Get-Process {
+            param([string]$Name, $ErrorAction)
+            return @([pscustomobject]@{ Id = 4242; Path = $script:ProcPath })
+        }
+        function Get-ProcessCommandLine { param([int]$ProcessId) return $script:ProcCmdLine }
+        function Stop-Process { param([int]$Id, [switch]$Force, $ErrorAction) $script:StoppedIds += $Id }
+        Stop-ManagedEmbedder -EmbedderJson $embJson
+        Check 'Stop-ManagedEmbedder: does not kill llama-server lacking embedder --port' ($script:StoppedIds.Count -eq 0)
+        $script:ProcCmdLine = '"C:\sfoltire\llama\llama-server.exe" --model C:\models\harrier.gguf --host 127.0.0.1 --port 8082 --embeddings --pooling last'
+        Stop-ManagedEmbedder -EmbedderJson $embJson
+        Check 'Stop-ManagedEmbedder: stops matching configured embedder' (
+            ($script:StoppedIds.Count -eq 1) -and ($script:StoppedIds[0] -eq 4242))
+    } finally {
+        Remove-Item Function:Get-Process -Force -ErrorAction SilentlyContinue
+        Remove-Item Function:Stop-Process -Force -ErrorAction SilentlyContinue
+        Set-Item -Path Function:Get-ProcessCommandLine -Value $origGetProcessCmdLine
+    }
 } finally {
     Remove-Item -Path $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item Env:SFOLTIRE_NO_MAIN -ErrorAction SilentlyContinue

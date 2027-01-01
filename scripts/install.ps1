@@ -220,6 +220,98 @@ function Test-InteractiveHost {
     return -not [Console]::IsInputRedirected
 }
 
+function Resolve-NativeExitCode {
+    param([object]$ExitCode)
+    if ($null -eq $ExitCode) { return -1 }
+    $text = "$ExitCode".Trim()
+    if ($text -eq '') { return -1 }
+    $parsed = 0
+    if ([int]::TryParse($text, [ref]$parsed)) { return $parsed }
+    return -1
+}
+
+function Format-SpinnerLine {
+    param([string]$Label, [int]$Seconds)
+    return "  --  ${Label}... / ${Seconds}s"
+}
+
+function Wait-ProcessWithSpinner {
+    param(
+        [System.Diagnostics.Process]$Process,
+        [string]$Label,
+        [int]$PollMilliseconds = 250,
+        [bool]$Interactive = (Test-InteractiveHost)
+    )
+    $started = Get-Date
+    $lastPrinted = -1
+    if ($Interactive) {
+        $line = Format-SpinnerLine -Label $Label -Seconds 0
+        Write-Host -NoNewline ("`r" + $line)
+        $lastPrinted = 0
+    } else {
+        Write-Info "$Label..."
+    }
+    while (-not $Process.WaitForExit($PollMilliseconds)) {
+        if ($Interactive) {
+            $elapsed = [int]((Get-Date) - $started).TotalSeconds
+            if ($elapsed -ne $lastPrinted) {
+                $line = Format-SpinnerLine -Label $Label -Seconds $elapsed
+                Write-Host -NoNewline ("`r" + $line)
+                $lastPrinted = $elapsed
+            }
+        }
+    }
+    $null = $Process.WaitForExit()
+    $exitCode = Resolve-NativeExitCode -ExitCode $Process.ExitCode
+    $elapsed = [int]((Get-Date) - $started).TotalSeconds
+    if ($Interactive) {
+        $width = [Math]::Max(80, (Format-SpinnerLine -Label $Label -Seconds $elapsed).Length + 2)
+        Write-Host -NoNewline ("`r" + (' ' * $width) + "`r")
+    }
+    if ($exitCode -eq 0) {
+        Write-Ok "$Label ($($elapsed)s)"
+    } else {
+        Write-Warn "$Label failed (exit $exitCode, $($elapsed)s)"
+    }
+    return $exitCode
+}
+
+function Format-MigrateExitWarning {
+    param([object]$ExitCode)
+    $code = Resolve-NativeExitCode -ExitCode $ExitCode
+    return "sfoltire migrate exited with $code; check DATABASE_URL in .env and re-run migrate"
+}
+
+function Format-SetupIncompleteBox {
+    param(
+        [string]$Reason = 'setup did not finish',
+        [string]$LogDir = $PgLogDir,
+        [string]$RetryHint = 'fix the cause above and re-run the installer (or menu option 1)'
+    )
+    $postgresLog = Join-Path $LogDir 'postgres.log'
+    $gatewayLog = Join-Path $LogDir 'sfoltire.log'
+    return @(
+        '  +--------------------------------------------------------------+'
+        '  |  Setup incomplete'
+        '  +--------------------------------------------------------------+'
+        "  |  What failed  : $Reason"
+        "  |  postgres log : $postgresLog"
+        "  |  gateway log  : $gatewayLog"
+        "  |  How to retry : $RetryHint"
+        '  +--------------------------------------------------------------+'
+    ) -join "`n"
+}
+
+function Resolve-SetupStatus {
+    param(
+        [string[]]$Failures = @(),
+        [bool]$DbOk = $false
+    )
+    $list = @($Failures | Where-Object { $_ })
+    if (($list.Count -eq 0) -and $DbOk) { return 'ready' }
+    return 'incomplete'
+}
+
 function Test-Command {
     param([string]$Name)
     return [bool](Get-Command $Name -ErrorAction SilentlyContinue)
@@ -1372,6 +1464,58 @@ function Test-PgDataInitialized {
     return [System.IO.File]::Exists((Join-Path $PgDataPath 'PG_VERSION'))
 }
 
+function Test-PgVersionText {
+    param([string]$VersionText, [string]$ExpectedVersion = $PgMinor)
+    if ([string]::IsNullOrWhiteSpace($VersionText)) { return $false }
+    $pattern = '(^|[^0-9.])' + [regex]::Escape($ExpectedVersion) + '([^0-9.]|$)'
+    return [bool]($VersionText -match $pattern)
+}
+
+function Resolve-PgInstallAction {
+    param(
+        [bool]$PgCtlExists,
+        [bool]$PostgresExists,
+        [string]$VersionText,
+        [string]$ExpectedVersion = $PgMinor
+    )
+    if ($PgCtlExists -and $PostgresExists -and
+        (Test-PgVersionText -VersionText $VersionText -ExpectedVersion $ExpectedVersion)) {
+        return 'skip'
+    }
+    return 'install'
+}
+
+function Get-PgBinaryVersionText {
+    param([string]$ExePath)
+    if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) { return '' }
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = & $ExePath --version 2>$null
+        if ($null -eq $output) { return '' }
+        return (($output | ForEach-Object { "$_" }) -join ' ').Trim()
+    } catch {
+        return ''
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+}
+
+function Get-PgRootInstallAction {
+    param([string]$PgRootPath, [string]$ExpectedVersion = $PgMinor)
+    $bin = Join-Path $PgRootPath 'bin'
+    $pgCtl = Join-Path $bin 'pg_ctl.exe'
+    $postgres = Join-Path $bin 'postgres.exe'
+    $hasCtl = Test-Path -LiteralPath $pgCtl -PathType Leaf
+    $hasPostgres = Test-Path -LiteralPath $postgres -PathType Leaf
+    $versionText = ''
+    if ($hasCtl -and $hasPostgres) {
+        $versionText = Get-PgBinaryVersionText -ExePath $postgres
+    }
+    return Resolve-PgInstallAction -PgCtlExists $hasCtl -PostgresExists $hasPostgres `
+        -VersionText $versionText -ExpectedVersion $ExpectedVersion
+}
+
 function Get-PgExtensionStatements {
     return @(
         'CREATE EXTENSION IF NOT EXISTS vector;',
@@ -1432,6 +1576,50 @@ function Format-NativeArgument {
     [void]$builder.Append('\', $backslashes * 2)
     [void]$builder.Append('"')
     return $builder.ToString()
+}
+
+function Get-TarExePath {
+    $cmd = Get-Command tar.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd -and $cmd.Source) { return [string]$cmd.Source }
+    if ($env:SystemRoot) {
+        $candidate = Join-Path $env:SystemRoot 'System32\tar.exe'
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    }
+    return $null
+}
+
+function Get-TarExtractArguments {
+    param([string]$ZipPath, [string]$DestDir)
+    return @('-xf', $ZipPath, '-C', $DestDir)
+}
+
+function Expand-ZipFast {
+    param(
+        [string]$ZipPath,
+        [string]$DestDir,
+        [string]$Label = ''
+    )
+    if (-not $Label) { $Label = "extracting $(Split-Path -Leaf $ZipPath)" }
+    New-Item -ItemType Directory -Path $DestDir -Force | Out-Null
+    $tarExe = Get-TarExePath
+    if ($tarExe) {
+        $tarArgs = Get-TarExtractArguments -ZipPath $ZipPath -DestDir $DestDir
+        $argLine = ($tarArgs | ForEach-Object { Format-NativeArgument -Value "$_" }) -join ' '
+        try {
+            $tarProcess = Start-Process -FilePath $tarExe -ArgumentList $argLine -PassThru -NoNewWindow
+            $tarExitCode = Wait-ProcessWithSpinner -Process $tarProcess -Label $Label
+            if ($tarExitCode -eq 0) { return $true }
+            Write-Warn "tar.exe exited with $tarExitCode; falling back to Expand-Archive"
+        } catch {
+            Write-Warn "tar.exe could not start ($($_.Exception.Message)); falling back to Expand-Archive"
+        }
+    } else {
+        Write-Info "tar.exe not found; using Expand-Archive (slower)"
+    }
+    Write-Info "extracting with Expand-Archive: $Label"
+    Expand-Archive -Path $ZipPath -DestinationPath $DestDir -Force
+    Write-Ok "extracted $Label (Expand-Archive)"
+    return $false
 }
 
 # initdb argv as separate tokens. '--pwfile' and its path MUST stay two
@@ -1593,7 +1781,7 @@ function Install-Binary {
         if (-not (Stop-RunningInstalledBinaries)) {
             throw "sfoltire is still running from $InstallDir; close it (tray Quit) and re-run"
         }
-        Expand-Archive -Path (Join-Path $tmp $asset) -DestinationPath $tmp -Force
+        $null = Expand-ZipFast -ZipPath (Join-Path $tmp $asset) -DestDir $tmp -Label "extracting $asset"
         New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
         foreach ($name in @('sfoltire.exe', 'sfoltire-tray.exe', '.env.example', 'README.md')) {
             $source = Join-Path $tmp $name
@@ -1629,13 +1817,28 @@ function Install-Binary {
         }
     } else {
         Write-Ok "keeping existing $envPath (skipped sfoltire init)"
+        $migrateFailed = $false
+        $migCode = 0
         if (Test-DatabaseReady) {
-            Write-Info 'running: sfoltire migrate'
-            $migCode = Invoke-NativeNoPipe -FilePath $GatewayExe -Arguments @('migrate')
-            if ($migCode -eq 0) { Write-Ok 'sfoltire migrate finished' }
+            Write-Info 'running sfoltire migrate'
+            $migResult = Invoke-MigrateStep -GatewayExePath $GatewayExe -WorkingDirectory $InstallDir -Label 'sfoltire migrate'
+            $migCode = Resolve-NativeExitCode -ExitCode $migResult.ExitCode
+            if ($migResult.Ok -and ($migCode -eq 0)) {
+                Write-Ok 'sfoltire migrate finished'
+            } else {
+                $migrateFailed = $true
+                Write-Warn (Format-MigrateExitWarning -ExitCode $migCode)
+            }
         }
         if ($trayWasRunning) {
             Start-Tray | Out-Null
+            if ($migrateFailed) {
+                $box = Format-SetupIncompleteBox -Reason "sfoltire migrate failed (exit $migCode)" -LogDir $PgLogDir
+                Write-Host ''
+                if (Test-Path Env:NO_COLOR) { Write-Host $box } else { Write-Host $box -ForegroundColor Yellow }
+                Write-Host ''
+                return
+            }
             $elapsedSec = [int]((Get-Date) - $flowStarted).TotalSeconds
             $redirected = $false
             try { $redirected = [Console]::IsOutputRedirected } catch { $redirected = $false }
@@ -1921,10 +2124,26 @@ function Enable-Wsl2Stack {
 }
 
 # --- [4] local embedder ----------------------------------------------------
+# Ollama bundles its own llama-server.exe under ...\Ollama\lib\ollama\. That
+# binary is owned by Ollama and must never be picked up as the standalone
+# sfoltire embedder (or killed by the uninstaller).
+function Test-IsOllamaBundledLlamaServer {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    $normalized = $Path.Replace('/', '\')
+    return ($normalized -match '(?i)\\Ollama\\lib\\ollama\\')
+}
+
 function Get-LlamaServer {
     foreach ($name in @('llama-server', 'llama-server.exe')) {
         $cmd = Get-Command $name -ErrorAction SilentlyContinue
-        if ($cmd) { return $cmd.Source }
+        if ($cmd) {
+            $source = $cmd.Source
+            if (-not $source) { $source = $cmd.Path }
+            if ($source -and (-not (Test-IsOllamaBundledLlamaServer -Path $source))) {
+                return $source
+            }
+        }
     }
     $roots = @(
         (Join-Path $InstallDir 'llama'),
@@ -1935,6 +2154,7 @@ function Get-LlamaServer {
     foreach ($root in $roots) {
         if (-not (Test-Path $root)) { continue }
         $hit = Get-ChildItem -Path $root -Filter 'llama-server.exe' -Recurse -Depth 6 -ErrorAction SilentlyContinue |
+            Where-Object { -not (Test-IsOllamaBundledLlamaServer -Path $_.FullName) } |
             Select-Object -First 1
         if ($hit) { return $hit.FullName }
     }
@@ -2029,7 +2249,7 @@ function Install-LlamaCppZip {
             Remove-Item -Path $zip -Force -ErrorAction SilentlyContinue
             throw
         }
-        Expand-Archive -Path $zip -DestinationPath $dest -Force
+        $null = Expand-ZipFast -ZipPath $zip -DestDir $dest -Label "extracting $($asset.name)"
         Remove-Item -Path $zip -Force -ErrorAction SilentlyContinue
         $exe = Get-ChildItem -Path $dest -Filter 'llama-server.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
         if (-not $exe) { throw 'llama-server.exe was not found after extracting the archive' }
@@ -2533,7 +2753,7 @@ function Install-ReleaseBinaries {
         if (-not (Stop-RunningInstalledBinaries)) {
             throw "sfoltire is still running from $InstallDir; close it (tray Quit) and re-run"
         }
-        Expand-Archive -Path (Join-Path $tmp $asset) -DestinationPath $tmp -Force
+        $null = Expand-ZipFast -ZipPath (Join-Path $tmp $asset) -DestDir $tmp -Label "extracting $asset"
         New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
         foreach ($name in @('sfoltire.exe', 'sfoltire-tray.exe', 'README.md')) {
             $source = Join-Path $tmp $name
@@ -2551,7 +2771,7 @@ function Install-ReleaseBinaries {
         # own release workflow; a later Expand-Archive of PostgreSQL merges
         # around it because the EDB zip ships no vector.dll).
         New-Item -ItemType Directory -Path $PgRoot -Force | Out-Null
-        Expand-Archive -Path (Join-Path $tmp $PgVectorAsset) -DestinationPath $PgRoot -Force
+        $null = Expand-ZipFast -ZipPath (Join-Path $tmp $PgVectorAsset) -DestDir $PgRoot -Label "extracting $PgVectorAsset"
     } finally {
         Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -2657,6 +2877,48 @@ function Start-PgIfNeeded {
     return $false
 }
 
+function Initialize-PgCluster {
+    param(
+        [string]$InitDbExe,
+        [string]$DataDirPath,
+        [string]$Password,
+        [string]$User,
+        [int]$Port = $PgPort
+    )
+    $pwFile = Join-Path $env:TEMP ("sfoltire-pg-" + [guid]::NewGuid().ToString('N') + '.pwfile')
+    try {
+        [System.IO.File]::WriteAllText($pwFile, $Password, (New-Object System.Text.UTF8Encoding($false)))
+        $initArgs = (Get-InitDbArguments -DataDirPath $DataDirPath -PwFilePath $pwFile -User $User |
+            ForEach-Object { Format-NativeArgument -Value "$_" }) -join ' '
+        $initdbProcess = Start-Process -FilePath $InitDbExe -ArgumentList $initArgs -PassThru -NoNewWindow
+        $initExitCode = Wait-ProcessWithSpinner -Process $initdbProcess -Label 'initializing PostgreSQL 17 cluster'
+        if ($initExitCode -ne 0) {
+            if (Test-Path -LiteralPath $DataDirPath) {
+                Remove-Item -Path $DataDirPath -Recurse -Force -ErrorAction SilentlyContinue
+                Write-Warn "removed the half-created $DataDirPath; fix the cause above and re-run"
+            }
+            throw "initdb failed with exit code $initExitCode"
+        }
+    } finally {
+        Remove-Item -Path $pwFile -Force -ErrorAction SilentlyContinue
+    }
+    Write-Ok "initialized PostgreSQL cluster in $DataDirPath (UTF8/C locale)"
+    $confPath = Join-Path $DataDirPath 'postgresql.conf'
+    Add-PgConfigLine -Path $confPath -Key 'port' -Line "port = $Port" | Out-Null
+    Add-PgConfigLine -Path $confPath -Key 'listen_addresses' -Line "listen_addresses = '127.0.0.1'" | Out-Null
+}
+
+function Stop-PgForReset {
+    $pgCtl = Join-Path (Join-Path $PgRoot 'bin') 'pg_ctl.exe'
+    if (-not (Test-Path -LiteralPath $pgCtl -PathType Leaf)) { return }
+    $code = Invoke-NativeNoPipe -FilePath $pgCtl -Arguments @('stop', '-D', $PgDataDir, '-m', 'fast', '-w', '-t', '20')
+    if ($code -eq 0) {
+        Write-Ok 'stopped portable PostgreSQL before moving pgdata aside'
+    } else {
+        Write-Warn "pg_ctl stop before reset exited with $code"
+    }
+}
+
 function Ensure-PgDatabaseAndExtensions {
     param(
         [string]$Password,
@@ -2665,10 +2927,14 @@ function Ensure-PgDatabaseAndExtensions {
     $pgBin = Join-Path $PgRoot 'bin'
     $psql = Join-Path $pgBin 'psql.exe'
     if (-not (Test-Path $psql)) {
-        Write-Warn "psql.exe not found: $psql"
-        return
+        $reason = "psql.exe not found: $psql"
+        Write-Warn $reason
+        return [pscustomobject]@{ Ok = $false; AuthFailed = $false; ExitCode = 1; Reason = $reason }
     }
     $previousPgPassword = $env:PGPASSWORD
+    $failures = @()
+    $authFailed = $false
+    $lastExitCode = 0
     try {
         if ($Password) {
             $env:PGPASSWORD = $Password
@@ -2677,41 +2943,71 @@ function Ensure-PgDatabaseAndExtensions {
                 $code = Invoke-NativeQuiet {
                     & $createdb -h 127.0.0.1 -p $PgPort -U $PgUser $PgDatabase
                 }
+                $code = Resolve-NativeExitCode -ExitCode $code
                 if ($code -eq 0) {
                     Write-Ok "database $PgDatabase created"
+                } elseif ($code -eq 2) {
+                    $authFailed = $true
+                    $lastExitCode = $code
+                    $msg = "database check failed: password authentication failed (createdb exit $code)"
+                    Write-Warn $msg
+                    $failures += $msg
                 } else {
                     Write-Info "database $PgDatabase already exists (createdb exit $code)"
                 }
             }
-            foreach ($database in @($PgDatabase, 'template1')) {
-                foreach ($statement in @(Get-PgExtensionStatements)) {
-                    $code = Invoke-NativeQuiet {
-                        & $psql -h 127.0.0.1 -p $PgPort -U $PgUser -d $database -v ON_ERROR_STOP=1 -c $statement
-                    }
-                    if ($code -ne 0) {
-                        Write-Warn "extension step failed in $database`: $statement (exit $code)"
+            if (-not $authFailed) {
+                foreach ($database in @($PgDatabase, 'template1')) {
+                    foreach ($statement in @(Get-PgExtensionStatements)) {
+                        $code = Invoke-NativeQuiet {
+                            & $psql -h 127.0.0.1 -p $PgPort -U $PgUser -d $database -v ON_ERROR_STOP=1 -c $statement
+                        }
+                        $code = Resolve-NativeExitCode -ExitCode $code
+                        if ($code -ne 0) {
+                            if ($code -eq 2) { $authFailed = $true }
+                            $lastExitCode = $code
+                            $msg = "extension step failed in $database`: $statement (exit $code)"
+                            Write-Warn $msg
+                            $failures += $msg
+                        }
                     }
                 }
             }
-            Write-Ok 'extensions vector + pg_trgm ensured in sfoltire and template1'
+            if ($failures.Count -eq 0) {
+                Write-Ok 'extensions vector + pg_trgm ensured in sfoltire and template1'
+            }
         } elseif ($ExistingUrl) {
             foreach ($statement in @(Get-PgExtensionStatements)) {
                 $code = Invoke-NativeQuiet {
                     & $psql $ExistingUrl -v ON_ERROR_STOP=1 -c $statement
                 }
+                $code = Resolve-NativeExitCode -ExitCode $code
                 if ($code -ne 0) {
-                    Write-Warn "extension step failed: $statement (exit $code)"
+                    if ($code -eq 2) { $authFailed = $true }
+                    $lastExitCode = $code
+                    $msg = "extension step failed: $statement (exit $code)"
+                    Write-Warn $msg
+                    $failures += $msg
                 }
                 $code = Invoke-NativeQuiet {
                     & $psql $ExistingUrl template1 -v ON_ERROR_STOP=1 -c $statement
                 }
+                $code = Resolve-NativeExitCode -ExitCode $code
                 if ($code -ne 0) {
-                    Write-Warn "extension step failed in template1: $statement (exit $code)"
+                    if ($code -eq 2) { $authFailed = $true }
+                    $lastExitCode = $code
+                    $msg = "extension step failed in template1: $statement (exit $code)"
+                    Write-Warn $msg
+                    $failures += $msg
                 }
             }
-            Write-Ok 'extensions vector + pg_trgm ensured (existing DATABASE_URL)'
+            if ($failures.Count -eq 0) {
+                Write-Ok 'extensions vector + pg_trgm ensured (existing DATABASE_URL)'
+            }
         } else {
-            Write-Warn 'no database password available; skipping database/extension setup (set DATABASE_URL in .env, then re-run)'
+            $reason = 'no database password available; skipping database/extension setup (set DATABASE_URL in .env, then re-run)'
+            Write-Warn $reason
+            return [pscustomobject]@{ Ok = $false; AuthFailed = $false; ExitCode = 1; Reason = $reason }
         }
     } finally {
         if ($null -eq $previousPgPassword) {
@@ -2719,6 +3015,12 @@ function Ensure-PgDatabaseAndExtensions {
         } else {
             $env:PGPASSWORD = $previousPgPassword
         }
+    }
+    return [pscustomobject]@{
+        Ok         = ($failures.Count -eq 0)
+        AuthFailed = $authFailed
+        ExitCode   = $lastExitCode
+        Reason     = ($failures -join '; ')
     }
 }
 
@@ -2744,6 +3046,37 @@ function Invoke-UninstallChoice {
         Write-Info "run it manually: irm $UninstallUrl | iex"
     } finally {
         if ($tmpFile) { Remove-Item -Path $tmpFile -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Invoke-MigrateStep {
+    param(
+        [string]$GatewayExePath,
+        [string]$WorkingDirectory,
+        [string]$Label = 'sfoltire migrate'
+    )
+    if (-not (Test-Path -LiteralPath $GatewayExePath -PathType Leaf)) {
+        return [pscustomobject]@{
+            Ok = $false
+            ExitCode = -1
+            Reason = "sfoltire.exe not found at $GatewayExePath"
+        }
+    }
+    $outFile = Join-Path $env:TEMP ("sfoltire-migrate-" + [guid]::NewGuid().ToString('N') + '.out.log')
+    $errFile = Join-Path $env:TEMP ("sfoltire-migrate-" + [guid]::NewGuid().ToString('N') + '.err.log')
+    try {
+        $process = Start-Process -FilePath $GatewayExePath -ArgumentList @('migrate') `
+            -WorkingDirectory $WorkingDirectory -NoNewWindow -PassThru `
+            -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+        $exitCode = Wait-ProcessWithSpinner -Process $process -Label $Label
+        $exitCode = Resolve-NativeExitCode -ExitCode $exitCode
+        return [pscustomobject]@{
+            Ok = ($exitCode -eq 0)
+            ExitCode = $exitCode
+            Reason = if ($exitCode -eq 0) { '' } else { Format-MigrateExitWarning -ExitCode $exitCode }
+        }
+    } finally {
+        Remove-Item -Path $outFile, $errFile -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -2796,20 +3129,35 @@ function Install-NativeStack {
 
     # Step 2/4 - portable PostgreSQL 17 (pinned EDB zip, SHA-256 verified).
     Write-StepNumber -Current 2 -Total 4 -Text 'Portable PostgreSQL 17 cluster & extensions'
-    $cacheDir = Join-Path $DataDir 'cache'
-    New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
-    $cacheFile = Join-Path $cacheDir $PgZipName
-    if ((Test-Path $cacheFile) -and ((Get-Sha256 -Path $cacheFile) -eq $PgZipSha256)) {
-        Write-Info "using cached $cacheFile"
+    $pgInstallAction = Get-PgRootInstallAction -PgRootPath $PgRoot -ExpectedVersion $PgMinor
+    if ($pgInstallAction -eq 'skip') {
+        Write-Ok "portable PostgreSQL $PgMinor already installed in $PgRoot (skipping download/extract)"
     } else {
-        $partFile = "$cacheFile.part"
-        Remove-Item -Path $partFile -Force -ErrorAction SilentlyContinue
-        Write-Info "downloading $PgZipName (~386 MB, the portable PostgreSQL 17 binaries)..."
-        Get-File -Url $PgZipUrl -Out $partFile
-        Assert-Sha256Digest -File $partFile -Expected $PgZipSha256 -Label $PgZipName
-        Move-Item -Path $partFile -Destination $cacheFile -Force
+        $cacheDir = Join-Path $DataDir 'cache'
+        New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
+        $cacheFile = Join-Path $cacheDir $PgZipName
+        $needPgDownload = $true
+        if (Test-Path -LiteralPath $cacheFile -PathType Leaf) {
+            Write-Info "verifying SHA-256 of cached $PgZipName (~386 MB archive)..."
+            if ((Get-Sha256 -Path $cacheFile) -eq $PgZipSha256) {
+                Write-Ok "SHA-256 verified: $PgZipName (cached)"
+                $needPgDownload = $false
+            } else {
+                Write-Warn "cached $PgZipName failed SHA-256 expectation; re-downloading"
+                Remove-Item -LiteralPath $cacheFile -Force -ErrorAction SilentlyContinue
+            }
+        }
+        if ($needPgDownload) {
+            $partFile = "$cacheFile.part"
+            Remove-Item -LiteralPath $partFile -Force -ErrorAction SilentlyContinue
+            Write-Info "downloading $PgZipName (~386 MB, the portable PostgreSQL 17 binaries)..."
+            Get-File -Url $PgZipUrl -Out $partFile
+            Write-Info "verifying SHA-256 of downloaded $PgZipName (386 MB archive)..."
+            Assert-Sha256Digest -File $partFile -Expected $PgZipSha256 -Label $PgZipName
+            Move-Item -LiteralPath $partFile -Destination $cacheFile -Force
+        }
+        $null = Expand-ZipFast -ZipPath $cacheFile -DestDir $InstallDir -Label "extracting PostgreSQL $PgMinor ($PgZipName)"
     }
-    Expand-Archive -Path $cacheFile -DestinationPath $InstallDir -Force
     $pgBin = Join-Path $PgRoot 'bin'
     $initdb = Join-Path $pgBin 'initdb.exe'
     if (-not (Test-Path $initdb)) {
@@ -2819,7 +3167,15 @@ function Install-NativeStack {
     Write-Ok "pgvector layout OK under $PgRoot"
 
     $envPath = Join-Path $InstallDir '.env'
+    $pgDataInitialized = Test-PgDataInitialized -PgDataPath $PgDataDir
     $envExistedBefore = [System.IO.File]::Exists($envPath)
+    $preservedEnv = Join-Path $DataDir '.env'
+    if ((-not $envExistedBefore) -and $pgDataInitialized -and [System.IO.File]::Exists($preservedEnv)) {
+        New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+        Copy-Item -LiteralPath $preservedEnv -Destination $envPath -Force
+        $envExistedBefore = $true
+        Write-Ok "reused preserved .env from $preservedEnv (matches kept pgdata)"
+    }
     if (-not $envExistedBefore) {
         $examplePath = Join-Path $InstallDir '.env.example'
         if (Test-Path $examplePath) {
@@ -2830,46 +3186,10 @@ function Install-NativeStack {
         }
     }
     $pgPassword = $null
-    $freshCluster = $false
-    if (-not (Test-PgDataInitialized -PgDataPath $PgDataDir)) {
-        $freshCluster = $true
+    $freshCluster = -not $pgDataInitialized
+    if ($freshCluster) {
         $pgPassword = New-PgPassword
-        $pwFile = Join-Path $env:TEMP ("sfoltire-pg-" + [guid]::NewGuid().ToString('N') + '.pwfile')
-        try {
-            [System.IO.File]::WriteAllText($pwFile, $pgPassword, (New-Object System.Text.UTF8Encoding($false)))
-            $initArgs = (Get-InitDbArguments -DataDirPath $PgDataDir -PwFilePath $pwFile -User $PgUser |
-                ForEach-Object { Format-NativeArgument -Value "$_" }) -join ' '
-            Write-Host '-- initializing PostgreSQL 17 cluster (this may take 1-3 minutes)...' -ForegroundColor DarkGray
-            # Poll instead of a single -Wait so elapsed-seconds ticks keep
-            # rendering while initdb runs (a silent 1-3 minutes looks frozen).
-            $initdbProcess = Start-Process -FilePath $initdb -ArgumentList $initArgs -PassThru -NoNewWindow
-            $initdbStart = Get-Date
-            $initdbTick = 15
-            while (-not $initdbProcess.WaitForExit(1000)) {
-                $initdbElapsed = [int](Get-Date).Subtract($initdbStart).TotalSeconds
-                if ($initdbElapsed -ge $initdbTick) {
-                    Write-Host "   ... ${initdbElapsed}s" -ForegroundColor DarkGray
-                    $initdbTick += 15
-                }
-            }
-            $process = $initdbProcess
-            if ($process.ExitCode -ne 0) {
-                # Brand-new cluster only (PG_VERSION did not exist before this
-                # run): delete the half-created data dir so a retry works.
-                # An existing cluster never reaches this block.
-                if ($freshCluster -and (Test-Path $PgDataDir)) {
-                    Remove-Item -Path $PgDataDir -Recurse -Force -ErrorAction SilentlyContinue
-                    Write-Warn "removed the half-created $PgDataDir; fix the cause above and re-run"
-                }
-                throw "initdb failed with exit code $($process.ExitCode)"
-            }
-        } finally {
-            Remove-Item -Path $pwFile -Force -ErrorAction SilentlyContinue
-        }
-        Write-Ok "initialized PostgreSQL cluster in $PgDataDir (UTF8/C locale)"
-        $confPath = Join-Path $PgDataDir 'postgresql.conf'
-        Add-PgConfigLine -Path $confPath -Key 'port' -Line "port = $PgPort" | Out-Null
-        Add-PgConfigLine -Path $confPath -Key 'listen_addresses' -Line "listen_addresses = '127.0.0.1'" | Out-Null
+        Initialize-PgCluster -InitDbExe $initdb -DataDirPath $PgDataDir -Password $pgPassword -User $PgUser
     } else {
         Write-Info "existing PostgreSQL data found in $PgDataDir; preserving it untouched"
     }
@@ -2877,14 +3197,51 @@ function Install-NativeStack {
 
     $existingUrl = $null
     if (Test-Path $envPath) { $existingUrl = Get-EnvValue -Path $envPath -Key 'DATABASE_URL' }
-    $existingPassword = $null
-    if ($existingUrl -and ($existingUrl -match '^postgres(?:ql)?://[^:/@]+:([^@]+)@')) {
-        $existingPassword = [System.Uri]::UnescapeDataString($Matches[1])
-    }
+    $setupFailures = @()
     if ($freshCluster) {
-        Ensure-PgDatabaseAndExtensions -Password $pgPassword
+        $pgSetup = Ensure-PgDatabaseAndExtensions -Password $pgPassword
     } else {
-        Ensure-PgDatabaseAndExtensions -ExistingUrl $existingUrl
+        $pgSetup = Ensure-PgDatabaseAndExtensions -ExistingUrl $existingUrl
+    }
+    if (-not $pgSetup.Ok) {
+        if ($pgSetup.AuthFailed) {
+            Write-Fail "PostgreSQL rejected the password from DATABASE_URL (psql exit $($pgSetup.ExitCode)): existing pgdata and .env do not match"
+            if (Test-InteractiveHost) {
+                Write-Host '  1) Move old pgdata aside (pgdata.bak-<ts>) and initialize a fresh matching cluster'
+                Write-Host '  2) Keep existing pgdata and abort so I can fix DATABASE_URL'
+                Write-Host '  b) Back'
+                $authChoice = Read-Choice -Prompt 'choose [1-2, b]' -Default '2'
+            } else {
+                $authChoice = '2'
+            }
+            if ($authChoice -match '^(b|back)$') { return }
+            if ($authChoice -eq '1') {
+                Stop-PgForReset
+                if (Test-Path -LiteralPath $PgDataDir) {
+                    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+                    $pgBackup = "$PgDataDir.bak-$stamp"
+                    Move-Item -LiteralPath $PgDataDir -Destination $pgBackup -Force
+                    Write-Warn "moved old pgdata aside to $pgBackup"
+                }
+                $freshCluster = $true
+                $pgPassword = New-PgPassword
+                Initialize-PgCluster -InitDbExe $initdb -DataDirPath $PgDataDir -Password $pgPassword -User $PgUser
+                Start-PgIfNeeded | Out-Null
+                $pgSetup = Ensure-PgDatabaseAndExtensions -Password $pgPassword
+                if (-not $pgSetup.Ok) {
+                    $setupFailures += "PostgreSQL extensions were not ensured (exit $($pgSetup.ExitCode)): $($pgSetup.Reason)"
+                }
+            } else {
+                $reason = 'PostgreSQL password authentication failed against existing pgdata; fix DATABASE_URL in .env and re-run'
+                Write-Warn $reason
+                Write-Host ''
+                $box = Format-SetupIncompleteBox -Reason $reason -LogDir $PgLogDir
+                if (Test-Path Env:NO_COLOR) { Write-Host $box } else { Write-Host $box -ForegroundColor Yellow }
+                return
+            }
+        } else {
+            $setupFailures += "PostgreSQL extensions were not ensured (exit $($pgSetup.ExitCode)): $($pgSetup.Reason)"
+        }
     }
 
     # Step 3/4 - optional local embedder (tray-managed llama-server).
@@ -2999,44 +3356,18 @@ function Install-NativeStack {
         Write-Ok 'SFOLTIRE_UPSTREAM_MAX_CTX=0 (auto-detect)'
     }
     if (Test-Path $GatewayExe) {
-        Write-Info "running: sfoltire migrate (the first run creates the schema; this can take a while)..."
-        Push-Location $InstallDir
-        try {
-            # Elapsed-tick wait (same style as Invoke-NativeNoPipe): a
-            # multi-minute first-run migrate must not render nothing after the
-            # pre-step line. The child's stdout stays discarded (temp file,
-            # deleted below) exactly as Invoke-NativeQuiet did; only the ticks
-            # are new. Arguments and exit-code handling are unchanged.
-            # GUID name: the file must NOT exist beforehand (Start-Process
-            # -RedirectStandardOutput fails on an existing file).
-            $outFile = Join-Path $env:TEMP ("sfoltire-migrate-" + [guid]::NewGuid().ToString('N') + '.out.log')
-            $process = Start-Process -FilePath $GatewayExe -ArgumentList @('migrate') `
-                -WorkingDirectory $InstallDir -NoNewWindow -PassThru `
-                -RedirectStandardOutput $outFile
-            $tick = 15
-            $elapsed = 0
-            while ($true) {
-                if ($process.WaitForExit(1000)) { break }
-                $elapsed++
-                if ($elapsed -ge $tick) {
-                    Write-Info "sfoltire migrate still running... ${elapsed}s"
-                    $tick += 15
-                }
-            }
-            # PS 5.1 guard: with -RedirectStandardOutput the returned Process
-            # object's ExitCode can be null until a handle-forcing WaitForExit()
-            # runs; the process has already exited, so this returns immediately.
-            $null = $process.WaitForExit()
-            $code = $process.ExitCode
-            Remove-Item -Path $outFile -Force -ErrorAction SilentlyContinue
-        } finally {
-            Pop-Location
-        }
-        if ($code -eq 0) {
+        Write-Info "running sfoltire migrate (the first run creates the schema; this can take a while)..."
+        $migrateResult = Invoke-MigrateStep -GatewayExePath $GatewayExe -WorkingDirectory $InstallDir -Label 'sfoltire migrate'
+        $migrateExitCode = Resolve-NativeExitCode -ExitCode $migrateResult.ExitCode
+        if ($migrateResult.Ok -and ($migrateExitCode -eq 0)) {
             Write-Ok 'sfoltire migrate finished'
         } else {
-            Write-Warn "sfoltire migrate exited with $code; check DATABASE_URL in $envPath and re-run migrate"
+            Write-Warn (Format-MigrateExitWarning -ExitCode $migrateExitCode)
+            $setupFailures += "sfoltire migrate failed (exit $migrateExitCode)"
         }
+    } else {
+        Write-Warn "sfoltire.exe not found at $GatewayExe; skipping migrate"
+        $setupFailures += "sfoltire.exe not found at $GatewayExe; migrate was not run"
     }
     Install-Shortcuts
     Start-Tray | Out-Null
@@ -3056,6 +3387,17 @@ function Install-NativeStack {
         Write-Ok 'Web UI healthy (db.ok)'
     } else {
         Write-Warn 'health check did not confirm db.ok within 8s; the tray may still be starting'
+        $setupFailures += 'health check did not confirm db.ok within 8s'
+    }
+    $setupStatus = Resolve-SetupStatus -Failures $setupFailures -DbOk $dbOk
+    if ($setupStatus -ne 'ready') {
+        $reasons = @($setupFailures | Where-Object { $_ })
+        if ($reasons.Count -eq 0) { $reasons += 'setup did not finish' }
+        Write-Host ''
+        $box = Format-SetupIncompleteBox -Reason ($reasons -join '; ') -LogDir $PgLogDir
+        if (Test-Path Env:NO_COLOR) { Write-Host $box } else { Write-Host $box -ForegroundColor Yellow }
+        Write-Host ''
+        return
     }
     $harnesses = @(Get-Harness)
     if ($harnesses.Count -eq 0) {
@@ -3114,7 +3456,7 @@ function Update-Sfoltire {
             if (-not (Stop-RunningInstalledBinaries)) {
                 throw "sfoltire is still running from $InstallDir; close it (tray Quit) and re-run"
             }
-            Expand-Archive -Path (Join-Path $tmp $asset) -DestinationPath $tmp -Force
+            $null = Expand-ZipFast -ZipPath (Join-Path $tmp $asset) -DestDir $tmp -Label "extracting $asset"
             New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
             foreach ($name in @('sfoltire.exe', 'sfoltire-tray.exe', 'README.md')) {
                 $source = Join-Path $tmp $name
@@ -3123,7 +3465,7 @@ function Update-Sfoltire {
                 }
             }
             if ($includePgVector) {
-                Expand-Archive -Path (Join-Path $tmp $PgVectorAsset) -DestinationPath $PgRoot -Force
+                $null = Expand-ZipFast -ZipPath (Join-Path $tmp $PgVectorAsset) -DestDir $PgRoot -Label "extracting $PgVectorAsset"
                 Write-Ok "updated pgvector in $PgRoot"
             }
         } finally {
@@ -3135,17 +3477,13 @@ function Update-Sfoltire {
         }
         $envPath = Join-Path $InstallDir '.env'
         if ((Test-Path $envPath) -and (Test-Path $GatewayExe)) {
-            Write-Info 'running: sfoltire migrate'
-            Push-Location $InstallDir
-            try {
-                $code = Invoke-NativeNoPipe -FilePath $GatewayExe -Arguments @('migrate')
-                if ($code -eq 0) {
-                    Write-Ok 'sfoltire migrate finished'
-                } else {
-                    Write-Warn "sfoltire migrate exited with $code"
-                }
-            } finally {
-                Pop-Location
+            Write-Info 'running sfoltire migrate'
+            $migrateResult = Invoke-MigrateStep -GatewayExePath $GatewayExe -WorkingDirectory $InstallDir -Label 'sfoltire migrate'
+            $migrateExitCode = Resolve-NativeExitCode -ExitCode $migrateResult.ExitCode
+            if ($migrateResult.Ok -and ($migrateExitCode -eq 0)) {
+                Write-Ok 'sfoltire migrate finished'
+            } else {
+                Write-Warn (Format-MigrateExitWarning -ExitCode $migrateExitCode)
             }
         }
         Install-Shortcuts
